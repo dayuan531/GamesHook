@@ -388,7 +388,7 @@ private fun GamesHookUi(
             "panel_default_page", "hide_perf_dialog", "hide_flash_anim",
             "panel_no_ad", "oneplus_feat",
             "voice_vip", "combo_entry", "fps_entry", "focus_nav", "focus_whitelist",
-            "combo_alpha_zero", "b_auto_reply",
+            "combo_alpha_zero", "b_auto_reply", "sidebar_unlock", "game_photo", "filter_vip", "net_vip",
         )
     }
     var extraFlags by remember {
@@ -1471,6 +1471,10 @@ private fun MoreEnhancePage(
                 ExtraSwitchRow("focus_whitelist", "全沉浸：允许运行应用", "全沉浸下允许白名单应用正常打开", extra, onExtra)
                 ExtraSwitchRow("combo_alpha_zero", "允许按键完全透明", "指令和连点的按键不透明度可以调到 0", extra, onExtra)
                 ExtraSwitchRow("b_auto_reply", "弹幕自动回复", "开启游戏助手的弹幕自动回复", extra, onExtra)
+                ExtraSwitchRow("sidebar_unlock", "侧边栏应用不设上限", "解除侧边栏快捷应用最多 20 个的限制", extra, onExtra)
+                ExtraSwitchRow("game_photo", "解锁游戏相机", "解除设备与云控门槛，开放游戏相机全部功能", extra, onExtra)
+                ExtraSwitchRow("filter_vip", "解锁游戏滤镜会员", "游戏滤镜按会员处理，可自由使用", extra, onExtra)
+                ExtraSwitchRow("net_vip", "解锁网络加速会员", "迅游网络加速按有效会员处理", extra, onExtra)
                 Text(
                     "这些开关改动后需重启游戏助手作用域生效。",
                     fontSize = 11.sp,
@@ -2696,7 +2700,7 @@ private fun syncSettingsToSystem(enabled: Boolean, burn: Boolean, perfLabel: Str
                 "panel_default_page", "hide_perf_dialog", "hide_flash_anim",
                 "panel_no_ad", "oneplus_feat",
                 "voice_vip", "combo_entry", "fps_entry", "focus_nav", "focus_whitelist",
-                "combo_alpha_zero", "b_auto_reply",
+                "combo_alpha_zero", "b_auto_reply", "sidebar_unlock", "game_photo", "filter_vip", "net_vip",
             )
             val extraStr = extraKeys.joinToString("") {
                 "\\n$it=" + (if (prefs.getBoolean(it, false)) "1" else "0")
