@@ -16,8 +16,8 @@ android {
         applicationId = "dev.gameassistant.gameshook"
         minSdk = 33
         targetSdk = 36
-        versionCode = 4
-        versionName = "3.1"
+        versionCode = 5
+        versionName = "3.2"
     }
 
     // 签名信息从 local.properties 或环境变量读取，避免把 keystore 与密码提交到仓库
