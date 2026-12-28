@@ -933,17 +933,21 @@ class HookEntry : IXposedHookLoadPackage {
 
         // 移除 Root 检测：只 hook ur5.isRoot（应用层 Root 判断）。
         // vr5.isRoot 是树结构判断（节点名是否为空），hook 它会让 vr5.d 递归建树死循环 StackOverflow。
+        // 移除 Root 检测：只改真正的 Root 判断（/system/bin/su 文件检测），
+        // 绝不能动 ur5/vr5.isRoot —— 那是 Kotlin 反射的树结构判断，强制 false 会让
+        // 面板的仪表盘数据层初始化失败（性能页帧率/网络仪表盘空白）。
         if (readFlag(ctx, "no_root_check")) {
             try {
-                val cls = XposedHelpers.findClass("ur5", cl)
+                val cls = XposedHelpers.findClass(
+                    "com.platform.usercenter.tools.device.UCDeviceInfoUtil", cl)
                 XposedBridge.hookAllMethods(cls, "isRoot", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         param.result = false
                     }
                 })
-                log("hooked ur5.isRoot() -> false")
+                log("hooked UCDeviceInfoUtil.isRoot() -> false")
             } catch (t: Throwable) {
-                log("skip ur5.isRoot: $t")
+                log("skip UCDeviceInfoUtil.isRoot: $t")
             }
         }
 
