@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Games Hook</string>
+    <string-array name="xposedscope">
+        <item>com.oplus.games</item>
+    </string-array>
+</resources>

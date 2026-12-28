@@ -1,0 +1,37 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+local.properties
+
+# 签名与密钥
+*.keystore
+*.jks
+*.p12
+signing.properties
+keystore.properties
+
+# 产物
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.jar
+!app/libs/api-82.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.DS_Store
+
+# 日志
+*.log
