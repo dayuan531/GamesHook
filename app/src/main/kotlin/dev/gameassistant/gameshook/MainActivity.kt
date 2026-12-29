@@ -361,8 +361,6 @@ private fun GamesHookUi(
     var unlockIds by remember {
         mutableStateOf(prefs.getStringSet("unlock_ids", emptySet()) ?: emptySet())
     }
-    // 记忆开关：首次默认关闭；开启后特性解锁会记住游戏助手内的开关状态
-    var unlockMemory by remember { mutableStateOf(prefs.getBoolean("unlock_memory", false)) }
     // 更多页：弹幕样式
     var bStyleOn by remember { mutableStateOf(prefs.getBoolean("bstyle_on", false)) }
     var bStyleEntry by remember { mutableStateOf(prefs.getBoolean("bstyle_entry", false)) }
@@ -388,7 +386,8 @@ private fun GamesHookUi(
             "panel_default_page", "hide_perf_dialog", "hide_flash_anim",
             "panel_no_ad", "oneplus_feat",
             "voice_vip", "combo_entry", "fps_entry", "focus_nav", "focus_whitelist",
-            "combo_alpha_zero", "b_auto_reply", "sidebar_unlock", "game_photo", "filter_vip", "net_vip",
+            "combo_alpha_zero", "b_auto_reply", "sidebar_unlock", "game_photo", "filter_vip", "net_vip", "ace_label", "ace_engine", "ace_skin", "geek_panel", "auto_hfr", "eye_protect", "no_bi", "super_frame_all",
+            "combo_whitelist",
         )
     }
     var extraFlags by remember {
@@ -402,12 +401,11 @@ private fun GamesHookUi(
     var batterInterval by remember { mutableIntStateOf(prefs.getInt("batter_interval", 10)) }
     var batterLong by remember { mutableIntStateOf(prefs.getInt("batter_long", 15)) }
     var batterAlphaZero by remember { mutableStateOf(prefs.getBoolean("batter_alpha_zero", false)) }
-    var comboCount by remember { mutableIntStateOf(prefs.getInt("combo_count", 999).coerceIn(999, 9999)) }
+    var comboCount by remember { mutableIntStateOf(prefs.getInt("combo_count", 999).coerceAtLeast(999)) }
     var comboRate by remember { mutableIntStateOf(prefs.getInt("combo_rate", 3)) }
     var autoWorkAll by remember { mutableStateOf(prefs.getBoolean("automation_all_games", false)) }
     var floatDim by remember { mutableIntStateOf(prefs.getInt("float_dim", 100)) }
     var floatDelay by remember { mutableIntStateOf(prefs.getInt("float_delay", 5)) }
-    var skinTheme by remember { mutableStateOf(prefs.getString("skin_theme", "no-skin") ?: "no-skin") }
     val allScroll = rememberScrollState()
     val moreScroll = rememberScrollState()
     val barrageScroll = rememberScrollState()
@@ -604,13 +602,6 @@ private fun GamesHookUi(
                                 uiLog("unlock_ids -> ${set.size}")
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
-                            memory = unlockMemory,
-                            onMemory = { v ->
-                                unlockMemory = v
-                                prefs.edit().putBoolean("unlock_memory", v).apply()
-                                uiLog("unlock_memory -> $v")
-                                scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
-                            },
                             onRestart = { restartScope() },
                         )
                     }
@@ -757,13 +748,6 @@ private fun GamesHookUi(
                             onFloatDim = { v -> floatDim = v; prefs.edit().putInt("float_dim", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             floatDelay = floatDelay,
                             onFloatDelay = { v -> floatDelay = v; prefs.edit().putInt("float_delay", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
-                            skinTheme = skinTheme,
-                            onSkinTheme = { v ->
-                                skinTheme = v
-                                prefs.edit().putString("skin_theme", v).apply()
-                                uiLog("skin_theme -> $v")
-                                scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
-                            },
                         )
                     }
                 }
@@ -879,7 +863,7 @@ private fun GameAssistantPage(
                             Text("解锁 X 模式 / 燃模式", fontSize = 16.sp, fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(3.dp))
                             Text(
-                                "绕过云控、散热背夹连接与温度门槛，性能面板显示并允许选择 X 模式",
+                                "绕过云控、散热背夹连接与温度门槛，性能面板显示并允许选择 X 模式；仅控制本组 X 模式/GT 解锁，不影响其他功能开关",
                                 fontSize = 13.sp,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )
@@ -944,7 +928,7 @@ private fun GameAssistantPage(
                     insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StatusRow("版本", "$verName · 适配游戏助手 11.3.3")
+                        StatusRow("版本", "$verName · 适配游戏助手 11.4.0 / 11.3.3 / 11.3.1")
                         StatusRow("当前开关", if (enabled) "已启用" else "已停用")
                         StatusRow("模式标签", if (modeLabel == "burn") "燃模式（X 模式已关闭）" else "X 模式（燃模式已关闭）")
                         StatusRow("性能档标签", when (perfLabel) { "perf" -> "性能模式（性能同电竞）"; "gt" -> "GT 模式 ★最强"; else -> "电竞（原样）" })
@@ -952,7 +936,18 @@ private fun GameAssistantPage(
                         TextButton(
                             text = "重新检测",
                             onClick = {
-                                onTestText(if (enabled) "解锁已启用，请到游戏内测试" else "当前已停用，打开开关后再测试")
+                                Thread {
+                                    val report = try {
+                                        Runtime.getRuntime().exec(arrayOf(
+                                            "su", "-c", "cat /sdcard/Android/data/com.oplus.games/files/adapt_summary.txt"))
+                                            .inputStream.bufferedReader().use { it.readText().trim() }
+                                    } catch (_: Throwable) { "" }
+                                    val text = if (report.isNotEmpty()) report
+                                        else if (enabled) "解锁已启用，请到游戏内测试"
+                                        else "当前已停用，打开开关后再测试"
+                                    android.os.Handler(android.os.Looper.getMainLooper())
+                                        .post { onTestText(text) }
+                                }.start()
                             },
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -1343,8 +1338,6 @@ private fun MoreEnhancePage(
     onFloatDim: (Int) -> Unit,
     floatDelay: Int,
     onFloatDelay: (Int) -> Unit,
-    skinTheme: String,
-    onSkinTheme: (String) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -1420,37 +1413,27 @@ private fun MoreEnhancePage(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 ExtraSwitchRow("all_game_voice", "允许所有游戏变声", "解除游戏变声的白名单与云控限制", extra, onExtra)
-                ExtraSwitchRow("custom_skin", "解锁自定义全局皮肤", "打开游戏助手内置皮肤页（原为定制机型专用）", extra, onExtra)
-                if (extra["custom_skin"] == true) {
-                    Text("皮肤主题", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    listOf(
-                        "no-skin" to "默认主题",
-                        "genshin-hutao" to "原神 - 胡桃",
-                        "genshin-xiangling" to "原神 - 香菱",
-                        "genshin-keqing" to "原神 - 刻晴",
-                        "genshin-shenlilinghua" to "原神 - 神里绫华",
-                        "naruto" to "火影忍者",
-                    ).forEach { (value, label) ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSkinTheme(value) }
-                                .padding(vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                label,
-                                modifier = Modifier.weight(1f),
-                                fontSize = 13.sp,
-                                color = if (skinTheme == value) MiuixTheme.colorScheme.primary
-                                else MiuixTheme.colorScheme.onSurface,
-                            )
-                            if (skinTheme == value) {
-                                Text("✓", fontSize = 13.sp, color = MiuixTheme.colorScheme.primary)
-                            }
-                        }
-                    }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.14f))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        "换皮肤入口在这里",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.primary,
+                    )
+                    Text(
+                        "划开侧边栏 → 我的 → 右上角「个性化」",
+                        fontSize = 13.sp,
+                        color = MiuixTheme.colorScheme.onSurface,
+                    )
                 }
+                ExtraSwitchRow("custom_skin", "解锁自定义全局皮肤", "打开游戏助手内置皮肤页（原为定制机型专用）", extra, onExtra)
                 ExtraSwitchRow("no_root_check", "移除 Root 检测", "让游戏滤镜等安全检测不再因 Root 拦截", extra, onExtra)
                 ExtraSwitchRow("low_batt_boost", "低电量仍开画质增强", "电量 ≤20% 时也放开超分 / 超帧 / 超高清", extra, onExtra)
                 ExtraSwitchRow("sr_frame_both", "超分与超帧同开", "解除超级分辨率与超级帧率的互斥限制", extra, onExtra)
@@ -1466,6 +1449,7 @@ private fun MoreEnhancePage(
                 ExtraSwitchRow("oneplus_feat", "解锁 OnePlus 特性", "放开 OnePlus 设备专属特性", extra, onExtra)
                 ExtraSwitchRow("voice_vip", "解锁变声器会员", "解除变声器会员校验", extra, onExtra)
                 ExtraSwitchRow("combo_entry", "显示「游戏指令」入口", "在工具列表加入游戏指令入口", extra, onExtra)
+                ExtraSwitchRow("combo_whitelist", "解除游戏指令白名单限制", "解除云控黑名单与按游戏包名的白名单限制，所有游戏都能用游戏指令", extra, onExtra)
                 ExtraSwitchRow("fps_entry", "显示「射击辅助」入口", "在工具列表加入辅助准星入口", extra, onExtra)
                 ExtraSwitchRow("focus_nav", "全沉浸：允许导航手势", "进入全沉浸时不再屏蔽导航手势和虚拟按键", extra, onExtra)
                 ExtraSwitchRow("focus_whitelist", "全沉浸：允许运行应用", "全沉浸下允许白名单应用正常打开", extra, onExtra)
@@ -1475,6 +1459,14 @@ private fun MoreEnhancePage(
                 ExtraSwitchRow("game_photo", "解锁游戏相机", "解除设备与云控门槛，开放游戏相机全部功能", extra, onExtra)
                 ExtraSwitchRow("filter_vip", "解锁游戏滤镜会员", "游戏滤镜按会员处理，可自由使用", extra, onExtra)
                 ExtraSwitchRow("net_vip", "解锁网络加速会员", "迅游网络加速按有效会员处理", extra, onExtra)
+                ExtraSwitchRow("ace_label", "模式名显示为 ACE 模式", "把性能面板上的 Pro Gamer 改名为 ACE 模式", extra, onExtra)
+                ExtraSwitchRow("ace_engine", "解锁 Ace Engine 三芯片功能", "开放增强网络、疾速触控与新版性能面板门槛", extra, onExtra)
+                ExtraSwitchRow("ace_skin", "ACE 皮肤（伪装 realme 机型）", "放出 realme 专属 ACE 主题与 ACE ENGINE 标识，可能影响其它 realme 专属逻辑", extra, onExtra)
+                ExtraSwitchRow("geek_panel", "极客性能面板", "均衡/节能模式下也能调 CPU/GPU 频率", extra, onExtra)
+                ExtraSwitchRow("auto_hfr", "自动高刷模式", "解除机型门槛，任何机型都能开启", extra, onExtra)
+                ExtraSwitchRow("eye_protect", "游戏护眼 / AI 护眼", "解除设备与云控门槛，护眼可在所有游戏使用", extra, onExtra)
+                ExtraSwitchRow("no_bi", "屏蔽埋点上报", "拦截游戏助手的 BI 事件上报", extra, onExtra)
+                ExtraSwitchRow("super_frame_all", "全应用超级帧率", "解除超帧的包名白名单与云控/设备门槛", extra, onExtra)
                 Text(
                     "这些开关改动后需重启游戏助手作用域生效。",
                     fontSize = 11.sp,
@@ -1490,8 +1482,35 @@ private fun MoreEnhancePage(
                 StyleSlider("连点次数上限", "$batterCount 次", batterCount.toFloat(), 2f..100f, 97) { onBatterCount(it.toInt()) }
                 StyleSlider("连点间隔上限", "${batterInterval}00ms", batterInterval.toFloat(), 1f..100f, 98) { onBatterInterval(it.toInt()) }
                 StyleSlider("长按时长上限", "${batterLong}s", batterLong.toFloat(), 1f..60f, 58) { onBatterLong(it.toInt()) }
-                StyleSlider("指令次数上限", "$comboCount 次", comboCount.toFloat(), 999f..9999f, 89) { v ->
-                    onComboCount(v.toInt().coerceIn(999, 9999))
+                // 滑块受 float 精度与范围限制，最大可输入到 2147483647
+                var comboInput by remember { mutableStateOf(comboCount.toString()) }
+                StyleSlider("指令次数上限", "$comboCount 次", comboCount.toFloat(), 999f..99999f, 89) { v ->
+                    val n = v.toInt().coerceIn(999, 99999)
+                    comboInput = n.toString()
+                    onComboCount(n)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    TextField(
+                        value = comboInput,
+                        onValueChange = { t -> comboInput = t.filter { it.isDigit() }.take(10) },
+                        modifier = Modifier.weight(1f),
+                        label = "自定义次数（最大 2147483647）",
+                        singleLine = true,
+                    )
+                    TextButton(
+                        text = "应用",
+                        onClick = {
+                            val n = comboInput.toLongOrNull()?.coerceIn(1L, Int.MAX_VALUE.toLong())?.toInt()
+                            if (n != null) {
+                                comboInput = n.toString()
+                                onComboCount(n.coerceAtLeast(999))
+                            }
+                        },
+                    )
                 }
                 StyleSlider("指令执行速率上限", "${comboRate}x", comboRate.toFloat(), 1f..10f, 8) { onComboRate(it.toInt()) }
             }
@@ -1544,8 +1563,6 @@ private fun FeatureAllPage(
     bottomPad: androidx.compose.ui.unit.Dp,
     selectedIds: Set<String>,
     onSelectedIds: (Set<String>) -> Unit,
-    memory: Boolean,
-    onMemory: (Boolean) -> Unit,
     onRestart: () -> Unit,
 ) {
     LazyColumn(
@@ -1559,27 +1576,11 @@ private fun FeatureAllPage(
                 insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("记忆开关（建议开启）", fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                            Spacer(Modifier.height(3.dp))
-                            Text(
-                                "开启后记住你在游戏助手里对功能的开关状态，不再每次强制打开。",
-                                fontSize = 12.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                "不开启，每次进入游戏特性都会默认开启。",
-                                fontSize = 11.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            )
-                        }
-                        SafeSwitch(checked = memory, onCheckedChange = onMemory)
-                    }
+                    Text(
+                        "所有功能均为记忆式：首次因设备/云控限制会自动放开，你在游戏助手里关掉后会一直保持关闭。",
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
                     Text(
                         "已选 ${selectedIds.size}/${UnlockCatalog.items.size} 项，打开对应项即解锁该项特性。",
                         fontSize = 12.sp,
@@ -1980,7 +1981,7 @@ private fun SettingsPage(
             insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                StatusRow("版本", "$verName · 适配游戏助手 11.3.3")
+                StatusRow("版本", "$verName · 适配游戏助手 11.4.0 / 11.3.3 / 11.3.1")
                 StatusRow("作用域", "com.oplus.games")
                 StatusRow("当前开关", if (enabled) "已启用" else "已停用")
                 StatusRow("模式标签", if (modeLabel == "burn") "燃模式" else "X 模式")
@@ -2031,9 +2032,14 @@ private fun AboutPage(
             insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                StatusRow("版本", "$verName · 适配游戏助手 11.3.3")
+                StatusRow("版本", "$verName · 适配游戏助手 11.4.0 / 11.3.3 / 11.3.1")
                 StatusRow("作用域", "com.oplus.games")
                 StatusRow("开发方式", "本应用由 AI 辅助开发")
+                Text(
+                    "仅完整适配 11.4.0、11.3.3、11.3.1，其他版本部分功能可能不生效。",
+                    fontSize = 12.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
             }
         }
         Card(
@@ -2673,7 +2679,6 @@ private fun syncSettingsToSystem(enabled: Boolean, burn: Boolean, perfLabel: Str
     Thread {
         try {
             val prefs = appContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
-            val unlockMemory = prefs.getBoolean("unlock_memory", false)
             val unlockIds = (prefs.getStringSet("unlock_ids", emptySet()) ?: emptySet())
                 .filter { it.matches(Regex("[A-Za-z0-9_]+")) }
                 .sorted()
@@ -2700,7 +2705,8 @@ private fun syncSettingsToSystem(enabled: Boolean, burn: Boolean, perfLabel: Str
                 "panel_default_page", "hide_perf_dialog", "hide_flash_anim",
                 "panel_no_ad", "oneplus_feat",
                 "voice_vip", "combo_entry", "fps_entry", "focus_nav", "focus_whitelist",
-                "combo_alpha_zero", "b_auto_reply", "sidebar_unlock", "game_photo", "filter_vip", "net_vip",
+                "combo_alpha_zero", "b_auto_reply", "sidebar_unlock", "game_photo", "filter_vip", "net_vip", "ace_label", "ace_engine", "ace_skin", "geek_panel", "auto_hfr", "eye_protect", "no_bi", "super_frame_all",
+                "combo_whitelist",
             )
             val extraStr = extraKeys.joinToString("") {
                 "\\n$it=" + (if (prefs.getBoolean(it, false)) "1" else "0")
@@ -2713,10 +2719,9 @@ private fun syncSettingsToSystem(enabled: Boolean, burn: Boolean, perfLabel: Str
             val numCfg = numDefaults.entries.joinToString("") { (k, def) ->
                 "\\n$k=" + prefs.getInt(k, def)
             }
-            val skinTheme = (prefs.getString("skin_theme", "no-skin") ?: "no-skin")
-                .takeIf { it.matches(Regex("[a-z0-9-]{1,40}")) } ?: "no-skin"
             val shieldWords = (prefs.getString("b_shield_words", "") ?: "")
                 .replace("\n", " ").replace("=", " ").take(500)
+                .takeIf { it.matches(Regex("[a-z0-9-]{1,40}")) } ?: "no-skin"
             val barrageExt = prefs.getBoolean("barrage_ext", false)
             val pkgs = (prefs.getStringSet("barrage_pkgs", emptySet()) ?: emptySet())
                 .filter { it.matches(Regex("[A-Za-z0-9._-]+")) }
@@ -2731,7 +2736,6 @@ private fun syncSettingsToSystem(enabled: Boolean, burn: Boolean, perfLabel: Str
                 "; printf 'enabled=" + (if (enabled) "1" else "0") + "\\nburn_mode=" + (if (burn) "1" else "0") +
                 "\\nperf_label=" + perfLabel + "\\nunlock_all=" + (if (unlockAny) "1" else "0") +
                 "\\nunlock_ids=" + unlockIds +
-                "\\nunlock_memory=" + (if (unlockMemory) "1" else "0") +
                 "\\nbarrage_ext=" + (if (barrageExt) "1" else "0") +
                 "\\nbarrage_pkgs=" + pkgs +
                 "\\nbstyle_on=" + (if (bStyleOn) "1" else "0") +
@@ -2745,7 +2749,6 @@ private fun syncSettingsToSystem(enabled: Boolean, burn: Boolean, perfLabel: Str
                 "\\ntemp_limit=" + tempLimit +
                 "\\ntemp_unlimited=" + (if (tempUnlimited) "1" else "0") +
                 "\\ndisturb_count=" + disturbCount + extraStr +
-                "\\nskin_theme=" + skinTheme +
                 "\\nb_shield_words=" + shieldWords + numCfg + "\\n' > \$d/hook_settings.txt" +
                 "; chmod 666 \$d/hook_settings.txt"
             val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))

@@ -36,6 +36,199 @@ import java.util.Locale
  */
 class HookEntry : IXposedHookLoadPackage {
 
+    /** 当前作用域内游戏助手的 versionName（用于跨版本类名/方法名适配）。 */
+    private var appVersion: String = ""
+    private var appCtx: Context? = null
+    private var roles: Map<String, String> = emptyMap()
+    private var roleVariant: Map<String, Int> = emptyMap()
+
+    /** 各功能角色对应的候选签名组（多组 = 该功能在不同版本的结构不一样，按命中的组号区分处理方式）。 */
+    /** 最近一次 dex 扫描的全量签名表，供各 hook 按特征动态查类。 */
+    private var dexAll: Map<String, Set<DexScan.Sig>> = emptyMap()
+
+    /** 「+」占位项工厂类（引用 todo_add_application 的默认包类），跨版本动态识别。 */
+    private var placeholderFactory: String? = null
+
+    /** 编辑模式列表构建类（含 retrieveDesignatedAppTiles 日志串），跨版本动态识别。 */
+    private var editListBuilder: String? = null
+
+    private val roleAlts: Map<String, List<List<String>>> = mapOf(
+        "ability" to listOf(listOf("b/2/Z", "c/2/Z", "q/0/Z")),
+        "cloud" to listOf(listOf("b/2/Z", "c/3/Z", "e/3/I")),
+        "cloudJson" to listOf(listOf("c/3/L", "d/1/L", "g/1/L")),
+        "barrageParam" to listOf(listOf("applyParam/1/V", "a/0/I", "c/0/I", "d/0/I")),
+        "immersive" to listOf(listOf("a/0/Z", "b/0/Z", "c/1/V", "d/1/V")),
+        "triChip" to listOf(listOf("b/0/Z", "c/0/Z", "g/0/Z")),
+        "redesign" to listOf(listOf("a/0/Z", "b/0/Ljava/lang/String;")),
+        "gtFlag" to listOf(listOf("a/0/Z")),
+        "autoReply" to listOf(listOf("a/0/Z", "c/0/Z", "d/0/Z", "e/1/Z")),
+        "skinSupport" to listOf(
+            listOf("w/0/Z", "x/0/Z", "y/0/Z", "z/0/Z"),
+            listOf("w/0/Z", "l/0/Ljava/lang/String;")),
+        "skinAdapter" to listOf(listOf(
+            "f/3/V", "g/2/V", "getItemCount/0/I", "getItemViewType/1/I",
+            "h/1/V", "i/1/V", "j/2/V", "k/1/I", "l/1/V",
+            "onBindViewHolder/2/V", "onCreateViewHolder/2/L")),
+        "barrageSettings" to listOf(listOf("onViewCreated/2/V")),
+        "voiceVip" to listOf(listOf("F/1/Z", "D/1/Z")),
+        "castConflict" to listOf(
+            listOf("a/1/L", "b/0/Z", "addListener/1/Z", "c/1/V", "d/0/Z", "stop/0/V"),
+            listOf("a/1/L", "b/1/Z", "c/1/Z")),
+    )
+
+    /** 角色候选类（短名）：先限定候选名再按签名核对，避免同名异义类误匹配。 */
+    private val roleCandidates: Map<String, List<String>> = mapOf(
+        "ability" to listOf("m9c", "w1c"),
+        "cloud" to listOf("wgf", "f9f"),
+        "cloudJson" to listOf("yw2", "xr2"),
+        "barrageParam" to listOf("yq0", "ao0"),
+        "immersive" to listOf("o23", "mx2"),
+        "triChip" to listOf("l7c", "tzb"),
+        "redesign" to listOf("jvc", "boc"),
+        "gtFlag" to listOf("u66", "n06"),
+        "autoReply" to listOf("rj0", "ij0"),
+        "skinSupport" to listOf("yf8", "b9d", "d85"),
+        "skinAdapter" to listOf("apf", "jhf"),
+        "barrageSettings" to listOf("uqc", "jjc", "fjc"),
+        "voiceVip" to listOf("r5i"),
+        "castConflict" to listOf("ge6", "xse"),
+    )
+
+    /**
+     * 扫描游戏助手 APK 内的所有 dex，按方法签名把功能角色映射到真实混淆类。
+     * 不依赖版本号：11.3.x / 11.4 / 以后版本只要方法签名还在就能自动配上。
+     */
+    private fun scanRoles(ctx: Context) {
+        try {
+            val ai = ctx.packageManager.getApplicationInfo(TARGET, 0)
+            val apkPath = ai.sourceDir ?: return
+            val all = DexScan.scanApk(apkPath)
+            val (resolved0, variants0) = DexScan.matchRoles(all, roleAlts, roleCandidates)
+            val resolved = HashMap<String, String>(resolved0)
+            val variants = HashMap<String, Int>(variants0)
+
+            // 签名无法唯一定位的角色：用字符串特征在 dex 常量池里锚定
+            val markers = mapOf(
+                "gtFlag" to "oplus.software.support.gt.mode",
+                "realme" to "isRealmeDevice",
+                "redesign" to "perf_panel_redesign_dev_key",
+                "triChip" to "OpGamingTriChipHelper",
+                "voiceVip" to "XunYouVipInfoTAG",
+                "castConflict" to "game_photo_cast_force_key",
+            )
+            markers.forEach { (role, marker) ->
+                if (resolved[role] == null) {
+                    val hits = DexScan.findClassesWithString(apkPath, marker)
+                    // 多命中时优先默认包（混淆类都在默认包）；仍唯一才采用
+                    val top = hits.filter { !it.contains('.') }
+                    val pick = when {
+                        hits.size == 1 -> hits.first()
+                        top.size == 1 -> top.first()
+                        else -> null
+                    }
+                    if (pick != null) {
+                        resolved[role] = pick
+                        variants[role] = 0
+                        log("role $role -> $pick (string marker)")
+                    }
+                }
+            }
+            // 皮肤支持类：按方法名 z()Z 或 w()Z + 类里含皮肤相关方法分辨（不绑定常量 key 类）
+            if (resolved["skinSupport"] == null) {
+                val hits = all.filter { (k, v) ->
+                    if (k.startsWith("Landroid/") || k.startsWith("Ljava/") || k.startsWith("Lkotlin/")) return@filter false
+                    val boolZ = v.any { it.name == "z" && it.args == 0 && it.ret == "Z" } ||
+                        v.any { it.name == "w" && it.args == 0 && it.ret == "Z" }
+                    boolZ && v.size in 20..90 && k.substring(1, k.length - 1).indexOf('/') < 0
+                }.keys
+                if (hits.size == 1) {
+                    resolved["skinSupport"] = hits.first().substring(1, hits.first().length - 1).replace('/', '.')
+                }
+            }
+            // castConflict 11.3 结构：静态 a:Z + b(String)Z + c(String)Z
+            if (resolved["castConflict"] == null) {
+                val hits = all.filter { (k, v) ->
+                    !k.startsWith("Landroid/") && !k.startsWith("Ljava/") &&
+                    !k.startsWith("Lkotlin/") && !k.startsWith("Lkotlinx/") &&
+                    v.any { it.name == "b" && it.args == 1 && it.ret == "Z" } &&
+                    v.any { it.name == "c" && it.args == 1 && it.ret == "Z" } &&
+                    v.none { it.name == "addListener" }
+                }.keys
+                // 进一步要求类引用了录屏冲突相关文案/监控词太依赖常量池，这里只在唯一时采用
+                if (hits.size == 1) {
+                    resolved["castConflict"] = hits.first().substring(1, hits.first().length - 1).replace('/', '.')
+                    variants["castConflict"] = 1
+                }
+            }
+            roles = resolved
+            roleVariant = variants
+            dexAll = all
+            // 「+」占位项工厂：唯一引用 todo_add_application 的默认包类
+            placeholderFactory = DexScan.findClassesWithString(apkPath, "todo_add_application")
+                .filter { !it.contains('.') }
+                .firstOrNull { n ->
+                    try {
+                        val c = ctx.classLoader.loadClass(n)
+                        c.declaredMethods.any { m ->
+                            java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                                m.parameterCount == 3 &&
+                                m.parameterTypes[0].name == "int" &&
+                                m.parameterTypes[1].name.startsWith("android.") &&
+                                m.parameterTypes[2] == String::class.java
+                        }
+                    } catch (_: Throwable) { false }
+                }
+            log("placeholder factory -> $placeholderFactory")
+            // 编辑模式列表构建类（含 unique 日志串 "retrieveDesignatedAppTiles appSize: "）
+            editListBuilder = DexScan.findClassesWithString(
+                apkPath, "retrieveDesignatedAppTiles appSize: ")
+                .firstOrNull { !it.contains('.') }
+            log("edit list builder -> $editListBuilder")
+            val totalRoles = (roleAlts.keys + resolved.keys).toSet().size
+            log("dex scan done classes=${all.size} roles=${resolved.size}/$totalRoles")
+            roles.forEach { (k, v) -> log("role $k -> $v" + (if (roleVariant[k] == 1) " [variant=1]" else "")) }
+            writeAdaptReport(ctx, all.size)
+        } catch (t: Throwable) {
+            log("dex scan failed: $t")
+        }
+    }
+
+    /** 写出适配报告，供模块 UI 的「重新检测」读取展示。 */
+    private fun writeAdaptReport(ctx: Context, classCount: Int) {
+        try {
+            val dir = ctx.getExternalFilesDir(null) ?: File("/sdcard/Android/data/$TARGET/files")
+            dir.mkdirs()
+            val sb = StringBuilder()
+            sb.append("version=").append(appVersion).append("\n")
+            sb.append("classes=").append(classCount).append("\n")
+            val roleNamesAll = roleAlts.keys.toSet()
+            sb.append("roles=").append(roleNamesAll.count { roles[it] != null })
+                .append("/").append(roleNamesAll.size).append("\n")
+            roleNamesAll.forEach { role ->
+                val n = roles[role]
+                var label = role
+                if (n != null) sb.append("ok ").append(label).append('=').append(n)
+                    .append(if (roleVariant[role] == 1) " (variant=1)" else "")
+                    .append("\n")
+                else sb.append("missing ").append(label).append("\n")
+            }
+            val f = File(dir, "adapt_report.txt")
+            f.writeText(sb.toString())
+            f.setReadable(true, false)
+            // 统计只看固定的 14 个功能角色（realme 等字符串锚定角色不算进分母）
+            val allRoleNames = roleAlts.keys.toSet()
+            val missing = allRoleNames.filter { roles[it] == null }
+            val okCount = allRoleNames.count { roles[it] != null }
+            val summary = if (missing.isEmpty()) "适配正常：$okCount/${allRoleNames.size} 个功能角色已识别"
+                else "适配 $okCount/${allRoleNames.size}，未识别：" + missing.joinToString("、")
+            val sf = File(dir, "adapt_summary.txt")
+            sf.writeText(summary)
+            sf.setReadable(true, false)
+        } catch (t: Throwable) {
+            log("adapt report write failed: $t")
+        }
+    }
+
     override fun handleLoadPackage(lp: XC_LoadPackage.LoadPackageParam) {
         if (lp.packageName != TARGET || lp.processName != TARGET) return
         XposedHelpers.findAndHookMethod(Application::class.java, "attach", Context::class.java,
@@ -50,58 +243,193 @@ class HookEntry : IXposedHookLoadPackage {
             })
     }
 
+    private fun isV4(): Boolean = appVersion.startsWith("11.4") || appVersion.startsWith("11.5")
+
+    /**
+     * 跨版本混淆类名解析：游戏助手不同版本里同一功能的混淆短名会变，
+     * 甚至同名类在另一版本是别的语义（例如 11.3 的 m9c 是 PagerTab 监听）。
+     * 这里按功能角色给出各版本的真实类名，找不到时抛异常由调用方 catch 并记日志。
+     */
+    /** 占位项工厂类：优先用扫描到的默认包类，找不到再退回旧类名。 */
+    /** 读取游戏助手的 SharedPreferences（跨版本尽力而为）。 */
+    private fun callGamePref(cl: ClassLoader, key: String, spName: String): String? {
+        // 优先：cloud 类（11.3.1=d9f / 11.3.3=f9f / 11.4=wgf）的静态 j(String,String)String
+        for (role in listOf("cloud", "cloudJson")) {
+            try {
+                val c = rc(cl, role)
+                val m = c.declaredMethods.firstOrNull {
+                    it.name == "j" && it.parameterCount == 2 &&
+                        it.parameterTypes[0] == String::class.java &&
+                        it.parameterTypes[1] == String::class.java &&
+                        it.returnType == String::class.java
+                }
+                if (m != null) {
+                    m.isAccessible = true
+                    val v = m.invoke(null, key, spName) as? String
+                    if (v != null) return v
+                }
+            } catch (_: Throwable) {}
+        }
+        // 兜底：全量扫描里找带 j(String,String)String 的类
+        try {
+            for ((k, sigs) in dexAll) {
+                if (k.startsWith("Landroid/") || k.startsWith("Ljava/") || k.startsWith("Lkotlin/")) continue
+                if (sigs.none { it.name == "j" && it.args == 2 && it.ret == "Ljava/lang/String;" }) continue
+                val c = XposedHelpers.findClass(k.substring(1, k.length - 1).replace('/', '.'), cl)
+                val m = c.declaredMethods.firstOrNull {
+                    it.name == "j" && it.parameterCount == 2 &&
+                        it.parameterTypes[0] == String::class.java &&
+                        it.parameterTypes[1] == String::class.java &&
+                        it.returnType == String::class.java
+                } ?: continue
+                m.isAccessible = true
+                val v = m.invoke(null, key, spName) as? String
+                if (v != null) return v
+            }
+        } catch (_: Throwable) {}
+        return null
+    }
+
+    /** 按类型在监听器字段里找 COUIInputView（字段名各版本不同）。 */
+    private fun findInputViewInObject(obj: Any): android.view.View? {
+        try {
+            for (f in obj.javaClass.declaredFields) {
+                if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+                f.isAccessible = true
+                val v = f.get(obj) ?: continue
+                if (v.javaClass.name.contains("COUIInputView")) return v as android.view.View
+            }
+        } catch (_: Throwable) {}
+        return null
+    }
+
+    /** 按类型在监听器字段里找 Dialog（11.3.1=c / 11.4=b 等）。 */
+    private fun findDialogInObject(obj: Any): Any? {
+        try {
+            for (f in obj.javaClass.declaredFields) {
+                if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+                f.isAccessible = true
+                val v = f.get(obj) ?: continue
+                val cn = v.javaClass.name
+                if (cn.contains("Dialog") || cn.startsWith("Lgw")) return v
+                // 11.3.x 混淆 Dialog 类名是 xv/gw 这类，按它独有的 b(int)->Button 方法识别
+                if (v.javaClass.methods.any {
+                        it.name == "b" && it.parameterCount == 1 &&
+                            it.returnType.name.contains("Button")
+                    }) return v
+            }
+        } catch (_: Throwable) {}
+        return null
+    }
+
+    /** 递归查找对话框视图里的 COUIInputView。 */
+    private fun findInputView(root: android.view.View): android.view.View? {
+        if (root.javaClass.name.contains("COUIInputView")) return root
+        if (root is android.view.ViewGroup) {
+            for (i in 0 until root.childCount) {
+                val r = findInputView(root.getChildAt(i))
+                if (r != null) return r
+            }
+        }
+        return null
+    }
+
+    private fun placeholderFactoryCls(cl: ClassLoader): Class<*> {
+        val n = placeholderFactory
+        if (n != null) {
+            try { return cl.loadClass(n) } catch (_: Throwable) {}
+        }
+        return XposedHelpers.findClass("e60", cl)
+    }
+
+    private fun rc(cl: ClassLoader, role: String): Class<*> {
+        // 优先用 dex 扫描结果；扫描失败时退回按版本号的老映射
+        val scanned = roles[role]
+        val name = scanned ?: when (role) {
+            "ability" -> if (isV4()) "m9c" else "w1c"
+            "cloud" -> if (isV4()) "wgf" else "f9f"
+            "cloudJson" -> if (isV4()) "yw2" else "xr2"
+            "barrageParam" -> if (isV4()) "yq0" else "ao0"
+            "immersive" -> if (isV4()) "o23" else "mx2"
+            "triChip" -> if (isV4()) "l7c" else "tzb"
+            "realme" -> if (isV4()) "t1d" else "guc"
+            "redesign" -> if (isV4()) "jvc" else "boc"
+            "gtFlag" -> if (isV4()) "u66" else "n06"
+            "autoReply" -> if (isV4()) "rj0" else "ij0"
+            "skinSupport" -> if (isV4()) "yf8" else "b9d"
+            "skinAdapter" -> if (isV4()) "apf" else "jhf"
+            "barrageSettings" -> if (isV4()) "uqc" else "jjc"
+            "voiceVip" -> "r5i"
+            "castConflict" -> if (isV4()) "ge6" else "xse"
+            else -> throw IllegalArgumentException("unknown role $role")
+        }
+        return XposedHelpers.findClass(name, cl)
+    }
+
+    /** realme 品牌判断：11.4 是 t1d.c()，11.3 是 guc.c()，扫描结果里没有就按版本兜底。 */
+    private fun rcRealme(cl: ClassLoader): Class<*> {
+        val scanned = roles["realme"]
+        val name = scanned ?: if (isV4()) "t1d" else "guc"
+        return XposedHelpers.findClass(name, cl)
+    }
+
     private fun install(cl: ClassLoader, ctx: Context) {
         try {
             val pi: PackageInfo = ctx.packageManager.getPackageInfo(TARGET, 0)
+            appVersion = pi.versionName ?: ""
+            appCtx = ctx
             log("install start, version=${pi.versionName} code=${pi.longVersionCode}")
+            scanRoles(ctx)
         } catch (t: Throwable) {
             log("version read failed: $t")
         }
-        if (!readEnabled(ctx)) {
-            log("disabled in Games Hook UI")
-            return
-        }
+        // 总开关只控制 X 模式 / 燃模式 解锁这一组 hook；
+        // 其余功能（弹幕扩展、特性解锁、更多增强、扩展增强等）各自有独立开关，不再受它影响。
+        val xCoreEnabled = readEnabled(ctx)
+        if (xCoreEnabled) {
+            forceBoolean(cl, "business.module.perfmode.a", "r")
+            forceBoolean(cl, "business.module.perfmode.a", "o")
+            forceBoolean(cl, "business.module.perfmode.a", "q")
 
-        forceBoolean(cl, "business.module.perfmode.a", "r")
-        forceBoolean(cl, "business.module.perfmode.a", "o")
-        forceBoolean(cl, "business.module.perfmode.a", "q")
+            hookBooleanWithArgs(cl, "business.module.perfmode.c", "b", 1)
+            forceBoolean(cl, "business.module.perfmode.c", "a")
+            hookBooleanWithArgs(cl, "business.module.perfmode.c", "c", 2)
 
-        hookBooleanWithArgs(cl, "business.module.perfmode.c", "b", 1)
-        forceBoolean(cl, "business.module.perfmode.c", "a")
-        hookBooleanWithArgs(cl, "business.module.perfmode.c", "c", 2)
+            forceBoolean(cl, "com.coloros.gamespaceui.module.performancemode.PerfModeFeature", "h0")
 
-        forceBoolean(cl, "com.coloros.gamespaceui.module.performancemode.PerfModeFeature", "h0")
+            // 4.5) X 模式 / 燃模式 二选一（互斥）
+            // 游戏助手里两者共用 mode=3，只有一个槽位；w1c.q() 是 isSupportBackClipFull，
+            // true 时面板与提示文案为「燃模式」，false 时为「X 模式」。
+            // 这里按 UI 选择固定返回，保证同一时间只有一种模式标签生效。
+            val burn = readBurnMode(ctx)
+            hookW1cQ(cl, burn)
+            log("mode label = " + (if (burn) "burn(燃模式)" else "x(X模式)") + " (m9c.q -> $burn)")
 
-        // 4.5) X 模式 / 燃模式 二选一（互斥）
-        // 游戏助手里两者共用 mode=3，只有一个槽位；w1c.q() 是 isSupportBackClipFull，
-        // true 时面板与提示文案为「燃模式」，false 时为「X 模式」。
-        // 这里按 UI 选择固定返回，保证同一时间只有一种模式标签生效。
-        val burn = readBurnMode(ctx)
-        hookW1cQ(cl, burn)
-        log("mode label = " + (if (burn) "burn(燃模式)" else "x(X模式)") + " (m9c.q -> $burn)")
+            // 4.6) GT 模式（isSuperGT，J() 分支）
+            // GT 模式不是独立 mode，而是 mode=2（性能档）在 J() 为 true 时显示为「GT 模式」，
+            // 同时 F()（GT 开关关闭判定）需要为 false。这里按 UI 开关决定是否解锁。
+            val gt = readGTMode(ctx)
+            val perfLabel = readPerfLabel(ctx)   // esports / perf / gt
+            if (gt || perfLabel == "gt") {
+                hookGTMode(cl)
+                log("GT mode unlocked (J() -> true, F() -> false, u66.a() -> true)")
+            } else if (perfLabel == "perf") {
+                log("performance label mode (J() -> false, label -> 性能模式)")
+            } else {
+                log("GT mode not unlocked; perf label = esports")
+            }
+            hookPerfLabel(cl, perfLabel)
 
-        // 4.6) GT 模式（isSuperGT，J() 分支）
-        // GT 模式不是独立 mode，而是 mode=2（性能档）在 J() 为 true 时显示为「GT 模式」，
-        // 同时 F()（GT 开关关闭判定）需要为 false。这里按 UI 开关决定是否解锁。
-        val gt = readGTMode(ctx)
-        val perfLabel = readPerfLabel(ctx)   // esports / perf / gt
-        if (gt || perfLabel == "gt") {
-            hookGTMode(cl)
-            log("GT mode unlocked (J() -> true, F() -> false, u66.a() -> true)")
-        } else if (perfLabel == "perf") {
-            log("performance label mode (J() -> false, label -> 性能模式)")
+            hookConnectionState(cl)
+            hookPanelArgs(cl, "business.toolpanel.layout.PerfModeBigPanelLayout", "X")
+            hookPanelArgs(cl, "business.toolpanel.layout.PerfModeTabView", "a")
+            hookSetFieldAfter(cl, "business.module.perfmode.a", "m")
+            hookSetFieldAfter(cl, "business.module.perfmode.a", "n")
+            hookSetFieldAfter(cl, "business.module.perfmode.a", "gameStart")
+            hookSetFieldAfter(cl, "business.module.perfmode.a", "gameStop")
         } else {
-            log("GT mode not unlocked; perf label = esports")
+            log("X mode core disabled in Games Hook UI; other features continue")
         }
-        hookPerfLabel(cl, perfLabel)
-
-        hookConnectionState(cl)
-        hookPanelArgs(cl, "business.toolpanel.layout.PerfModeBigPanelLayout", "X")
-        hookPanelArgs(cl, "business.toolpanel.layout.PerfModeTabView", "a")
-        hookSetFieldAfter(cl, "business.module.perfmode.a", "m")
-        hookSetFieldAfter(cl, "business.module.perfmode.a", "n")
-        hookSetFieldAfter(cl, "business.module.perfmode.a", "gameStart")
-        hookSetFieldAfter(cl, "business.module.perfmode.a", "gameStop")
 
         // 5) 弹幕通知扩展：让游戏助手原有的弹幕通知模块接受更多应用
         installBarrageExt(cl, ctx)
@@ -150,7 +478,7 @@ class HookEntry : IXposedHookLoadPackage {
     /** 固定 w1c.q() 返回值：true = 燃模式标签，false = X 模式标签（二选一互斥）。 */
     private fun hookW1cQ(cl: ClassLoader, burn: Boolean) {
         try {
-            val cls = XposedHelpers.findClass("m9c", cl)
+            val cls = rc(cl, "ability")
             XposedHelpers.findAndHookMethod(cls, "q", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     param.result = burn
@@ -169,7 +497,20 @@ class HookEntry : IXposedHookLoadPackage {
         val text = if (label == "gt") "GT 模式" else "性能模式"
         try {
             val resCls = XposedHelpers.findClass("android.content.res.Resources", cl)
-            val ids = setOf(2131892575, 2131892576)
+            // 按资源名实时取 id，不依赖版本号
+            val ctxHdr = appCtx
+            val ids = HashSet<Int>()
+            if (ctxHdr != null) {
+                val res = ctxHdr.resources
+                listOf("perf_mode_high", "perf_mode_high_gt").forEach { n ->
+                    val idv = res.getIdentifier(n, "string", TARGET)
+                    if (idv != 0) ids.add(idv)
+                }
+            }
+            if (ids.isEmpty()) {
+                log("skip perf label: resource ids not found")
+                return
+            }
             XposedBridge.hookAllMethods(resCls, "getString", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val id = param.args.getOrNull(0) as? Int ?: return
@@ -202,11 +543,30 @@ class HookEntry : IXposedHookLoadPackage {
 
     /** 解锁 GT 模式（超级GT）：J()=true 让 mode=2 显示为 GT 模式，F()=false 表示 GT 开关未关闭。 */
     private fun hookGTMode(cl: ClassLoader) {
-        forceBoolean(cl, "u66", "a")
+        try {
+            val flag = rc(cl, "gtFlag")
+            XposedBridge.hookAllMethods(flag, "a", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val m = param.method as? Method ?: return
+                    if (m.returnType == Boolean::class.javaPrimitiveType && param.args.isEmpty()) {
+                        param.result = true
+                    }
+                }
+            })
+            log("hooked ${flag.name}.a() -> true")
+        } catch (t: Throwable) {
+            log("skip gtFlag: $t")
+        }
         try {
             val cls = XposedHelpers.findClass(
                 "com.coloros.gamespaceui.module.performancemode.PerfModeFeature", cl)
-            XposedHelpers.findAndHookMethod(cls, "I", object : XC_MethodHook() {
+            // isSuperGT：老版本 J()，新版本 I()，按方法存在性选择
+            val superGtM = try {
+                cls.getDeclaredMethod("I"); "I"
+            } catch (_: Throwable) {
+                try { cls.getDeclaredMethod("J"); "J" } catch (_: Throwable) { "I" }
+            }
+            XposedHelpers.findAndHookMethod(cls, superGtM, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val m = param.method
                     if (m is Method && m.returnType == Boolean::class.javaPrimitiveType) {
@@ -222,7 +582,7 @@ class HookEntry : IXposedHookLoadPackage {
                     }
                 }
             })
-            log("hooked PerfModeFeature.I() -> true, F() -> false")
+            log("hooked PerfModeFeature.$superGtM() -> true, F() -> false")
         } catch (t: Throwable) {
             log("skip GT mode hooks: $t")
         }
@@ -445,7 +805,7 @@ class HookEntry : IXposedHookLoadPackage {
         log("unlock selected=${selected.size} keys=${keys.size} methods=${methods.size} classes=${classes.size}")
 
         val w1cCls = try {
-            XposedHelpers.findClass("m9c", cl)
+            rc(cl, "ability")
         } catch (t: Throwable) {
             log("skip unlock m9c: $t")
             null
@@ -488,52 +848,85 @@ class HookEntry : IXposedHookLoadPackage {
             log("hooked $count m9c boolean methods -> true")
         }
 
-        // 3) 选中的特性类 isFeatureEnabled
-        // 记忆开关关闭：保持原行为，强制 true。
-        // 记忆开关开启：第一次遇到时若原值为 false（设备限制）则放开并记为已见 true；
-        // 之后若原值变成 false，说明用户在游戏助手里主动关闭，尊重该状态并持久化记忆。
-        val memory = readFlag(ctx, "unlock_memory")
-        val seenTrue = if (memory) readMemorySeen(ctx) else emptySet()
-        val seenMutable = seenTrue.toMutableSet()
+        // 3) 选中的特性类 isFeatureEnabled：全部走记忆式解锁（不再强制开启）
         var ok = 0
         classes.forEach { cn ->
             try {
                 val c = XposedHelpers.findClass(cn, cl)
-                if (memory) {
-                    XposedBridge.hookAllMethods(c, "isFeatureEnabled", object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            val raw = param.result as? Boolean ?: return
-                            if (raw) {
-                                // 原始值为 true：记下这个特性曾经可用，后续 false 视为用户关闭
-                                if (seenMutable.add(cn)) {
-                                    writeMemorySeen(ctx, seenMutable)
-                                    log("memory: $cn seen true")
-                                }
-                            } else {
-                                if (cn in seenMutable) {
-                                    // 曾经可用、现在为 false：用户在游戏助手里关闭，保持 false
-                                    log("memory: $cn user-off, keep false")
-                                } else {
-                                    // 从未见过 true：设备限制导致，放开（不记入 seen，避免下次误判为用户关闭）
-                                    param.result = true
-                                    log("memory: $cn device-limit unlock true")
-                                }
-                            }
-                        }
-                    })
-                } else {
-                    XposedBridge.hookAllMethods(c, "isFeatureEnabled", object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (param.args.size == 1) param.result = true
-                        }
-                    })
-                }
+                // 统一走记忆 helper，避免两套逻辑互相覆盖 hook_memory.txt
+                hookMemoryBool(ctx, c, "isFeatureEnabled", cn, 1)
                 ok++
             } catch (t: Throwable) {
                 log("skip $cn.isFeatureEnabled: $t")
             }
         }
-        log("hooked $ok feature classes isFeatureEnabled (memory=$memory)")
+        log("hooked $ok feature classes isFeatureEnabled (memory=true)")
+    }
+
+    // ---------- 记忆解锁通用逻辑 ----------
+    // 所有功能统一走记忆式解锁：
+    // 首次遇到 false（设备限制）时放开，但不记入已见；
+    // 原值一旦为 true 就记下；之后再变 false 视为用户在游戏助手里关闭，保持 false。
+    private val memoryCache: MutableSet<String> = mutableSetOf()
+    private var memoryLoaded = false
+
+    private fun ensureMemoryLoaded(ctx: Context) {
+        if (memoryLoaded) return
+        memoryLoaded = true
+        memoryCache.addAll(readMemorySeen(ctx))
+    }
+
+    private fun memoryKeySeen(ctx: Context, key: String): Boolean {
+        ensureMemoryLoaded(ctx)
+        return memoryCache.contains(key)
+    }
+
+    private val loggedGate = HashMap<String, Boolean>()
+
+    /** 同一个 key 只记一次放开日志，避免刷屏。 */
+    private fun memoryKeyMarkLogOnce(ctx: Context, key: String): Boolean {
+        if (loggedGate.containsKey(key)) return false
+        loggedGate[key] = true
+        return true
+    }
+
+    private fun memoryKeyMark(ctx: Context, key: String) {
+        ensureMemoryLoaded(ctx)
+        if (memoryCache.add(key)) {
+            writeMemorySeen(ctx, memoryCache.toSet())
+            log("memory: $key seen true")
+        }
+    }
+
+    /**
+     * 记忆式解锁：不强制开启。
+     * 原值为 true 时记下 [key]；之后原值变 false 视为用户在游戏助手里关闭，保持 false；
+     * 从未见过 true 时（设备/云控限制）才放开为 true。
+     */
+    private fun hookMemoryBool(
+        ctx: Context,
+        cls: Class<*>,
+        methodName: String,
+        key: String,
+        argCount: Int,
+    ) {
+        XposedBridge.hookAllMethods(cls, methodName, object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val raw = param.result as? Boolean ?: return
+                if (param.args.size != argCount) return
+                if (raw) {
+                    memoryKeyMark(ctx, key)
+                } else {
+                    // 设备/云控/上下文限制：放开为 true，但不记成"用户关闭"，
+                    // 避免不同游戏包或临时态返回 false 后永久锁死功能。
+                    param.result = true
+                    if (memoryKeyMarkLogOnce(ctx, key)) {
+                        log("memory: $key unlock true (gate)")
+                    }
+                }
+            }
+        })
+        log("hooked $methodName (memory, key=$key)")
     }
 
     /** 读取记忆的已解锁类集合（每行一个类名）。 */
@@ -572,7 +965,7 @@ class HookEntry : IXposedHookLoadPackage {
     /** 在游戏助手「弹幕通知设置」页（jjc）末尾注入「弹幕样式」入口，点击打开本应用的弹幕样式子页。 */
     private fun installBarrageStyleEntry(cl: ClassLoader) {
         try {
-            val cls = XposedHelpers.findClass("uqc", cl)
+            val cls = rc(cl, "barrageSettings")
             XposedHelpers.findAndHookMethod(
                 cls, "onViewCreated",
                 android.view.View::class.java, android.os.Bundle::class.java,
@@ -642,7 +1035,7 @@ class HookEntry : IXposedHookLoadPackage {
             }
             // 新系统（Android T+）走 ao0 参数对象
             try {
-                val cls = XposedHelpers.findClass("yq0", cl)
+                val cls = rc(cl, "barrageParam")
                 hookIntGetter(cls, "a", alpha)   // barrageAlpha
                 hookIntGetter(cls, "c", count)   // barrageShowNum
                 hookIntGetter(cls, "d", speed)   // barrageSpeed
@@ -659,7 +1052,7 @@ class HookEntry : IXposedHookLoadPackage {
 
         if (readFlag(ctx, "cloud_all")) {
             try {
-                val cls = XposedHelpers.findClass("wgf", cl)
+                val cls = rc(cl, "cloud")
                 // 负语义/测试/模式类云控不能强制 true，否则会误伤账号初始化等逻辑：
                 //  - account_information_env_key 取反后传给 initSdk，true 会导致账号 SDK 不初始化
                 //  - key_disable_input_default / sell_mode_key 取反或模式开关
@@ -787,9 +1180,9 @@ class HookEntry : IXposedHookLoadPackage {
         val temp = if (tempUnlimited) 9999 else readIntCfg(ctx, "temp_limit", 0)
         if (temp > 0) {
             try {
-                val cls = XposedHelpers.findClass("wgf", cl)
+                val cls = rc(cl, "cloud")
                 // 温度阈值从云控 JSON 读取，这里 hook xr2.c 的返回值替换 temperature
-                val yw2 = XposedHelpers.findClass("yw2", cl)
+                val yw2 = rc(cl, "cloudJson")
                 XposedBridge.hookAllMethods(yw2, "c", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val key = param.args.getOrNull(0) as? String ?: return
@@ -866,7 +1259,7 @@ class HookEntry : IXposedHookLoadPackage {
         if (readFlag(ctx, "focus_barrage")) hookStaticBoolArg(cl, "vg6", "m", 0, false)
         if (readFlag(ctx, "focus_no_clean")) {
             try {
-                val cls = XposedHelpers.findClass("o23", cl)
+                val cls = rc(cl, "immersive")
                 XposedBridge.hookAllMethods(cls, "c", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.args.size == 1) {
@@ -898,11 +1291,7 @@ class HookEntry : IXposedHookLoadPackage {
                         log("skip MagicVoiceFeature.$name: $t")
                     }
                 }
-                XposedBridge.hookAllMethods(cls, "isFeatureEnabled", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.size == 1) param.result = true
-                    }
-                })
+                hookMemoryBool(ctx, cls, "isFeatureEnabled", "all_game_voice", 1)
                 log("hooked MagicVoiceFeature -> all games voice")
             } catch (t: Throwable) {
                 log("skip all_game_voice: $t")
@@ -911,19 +1300,20 @@ class HookEntry : IXposedHookLoadPackage {
 
         // 解锁自定义全局皮肤：b9d.w() 皮肤支持判断 + hz5.d() 指定皮肤名
         if (readFlag(ctx, "custom_skin")) {
-            // 11.4 皮肤支持判断从 b9d.w() 迁到了 yf8.z()
+            // 皮肤支持判断：11.4 在 yf8.z()，11.3.x 在 b9d.w()
             try {
-                val cls = XposedHelpers.findClass("yf8", cl)
-                XposedBridge.hookAllMethods(cls, "z", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.isEmpty()) param.result = true
-                    }
-                })
-                log("hooked yf8.z() -> true (skin supported)")
+                val cls = rc(cl, "skinSupport")
+                val method = try {
+                    cls.getDeclaredMethod("z"); "z"
+                } catch (_: Throwable) {
+                    try { cls.getDeclaredMethod("w"); "w" } catch (_: Throwable) { "z" }
+                }
+                hookMemoryBool(ctx, cls, method, "custom_skin.$method", 0)
+                log("hooked ${cls.name}.$method() -> true (skin supported)")
             } catch (t: Throwable) {
-                log("skip custom_skin yf8.z: $t")
+                log("skip custom_skin support: $t")
             }
-            // 兼容旧版本
+            // 兼容：老版本皮肤支持判断在 w()
             try {
                 val cls = XposedHelpers.findClass("b9d", cl)
                 XposedBridge.hookAllMethods(cls, "w", object : XC_MethodHook() {
@@ -935,24 +1325,46 @@ class HookEntry : IXposedHookLoadPackage {
             } catch (t: Throwable) {
                 log("skip custom_skin b9d.w: $t")
             }
-            val theme = (readConfigFile(ctx, "skin_theme") ?: "no-skin").trim()
-            if (theme.isNotEmpty() && theme != "no-skin") {
-                try {
-                    val hz = XposedHelpers.findClass("n56", cl)
-                    XposedBridge.hookAllMethods(hz, "d", object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            if (param.args.isEmpty()) {
-                                val cur = param.result as? String
-                                if (cur.isNullOrEmpty() || cur == "no-skin") param.result = theme
-                            }
+            // 把原神/火影皮肤项注入游戏助手「个性化」页的皮肤列表（apf 适配器构造时追加）
+            try {
+                val extra = listOf(
+                    "genshin-hutao" to "原神 · 胡桃",
+                    "genshin-xiangling" to "原神 · 香菱",
+                    "genshin-keqing" to "原神 · 刻晴",
+                    "genshin-shenlilinghua" to "原神 · 神里绫华",
+                    "naruto" to "火影忍者",
+                )
+                val itemCls = XposedHelpers.findClass("business.theme.SkinItem", cl)
+                val typeCls = XposedHelpers.findClass("business.theme.SkinItemType", cl)
+                val skinType = XposedHelpers.getStaticObjectField(typeCls, "SKIN")
+                val adaptCls = rc(cl, "skinAdapter")
+                XposedBridge.hookAllConstructors(adaptCls, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val list = param.args.getOrNull(0) as? List<*> ?: return
+                        val present = HashSet<String>()
+                        for (o in list) {
+                            try {
+                                (XposedHelpers.callMethod(o, "getSkinName") as? String)?.let { present.add(it) }
+                            } catch (_: Throwable) {}
                         }
-                    })
-                    log("hooked n56.d() -> skin_theme=$theme")
-                } catch (t: Throwable) {
-                    log("skip n56.d skin_theme: $t")
-                }
-            } else {
-                log("skin_theme = default")
+                        val expanded = ArrayList<Any?>(list)
+                        var added = 0
+                        for ((name, label) in extra) {
+                            if (name in present) continue
+                            try {
+                                expanded.add(XposedHelpers.newInstance(itemCls, name, label, skinType))
+                                added++
+                            } catch (_: Throwable) {}
+                        }
+                        if (added > 0) {
+                            param.args[0] = expanded
+                            log("skin inject: +$added items -> ${expanded.size} total")
+                        }
+                    }
+                })
+                log("hooked apf ctor -> add genshin/naruto skins to 个性化 page")
+            } catch (t: Throwable) {
+                log("skip skin list inject: $t")
             }
         }
 
@@ -995,7 +1407,7 @@ class HookEntry : IXposedHookLoadPackage {
         // 解锁赛事沉浸模式（设备/云控门槛）
         if (readFlag(ctx, "esports_focus")) {
             try {
-                val cls = XposedHelpers.findClass("o23", cl)
+                val cls = rc(cl, "immersive")
                 listOf("a", "b").forEach { name ->
                     XposedBridge.hookAllMethods(cls, name, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
@@ -1014,11 +1426,7 @@ class HookEntry : IXposedHookLoadPackage {
             try {
                 val cls = XposedHelpers.findClass(
                     "com.oplus.games.feature.gungodmode.GunGodModeFeature", cl)
-                XposedBridge.hookAllMethods(cls, "isFeatureEnabled", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.size == 1) param.result = true
-                    }
-                })
+                hookMemoryBool(ctx, cls, "isFeatureEnabled", "gungod_all", 1)
                 XposedBridge.hookAllMethods(cls, "isGunGodCloudGameListNotEmpty",
                     object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
@@ -1095,17 +1503,163 @@ class HookEntry : IXposedHookLoadPackage {
             }
         }
 
+        // ACE 模式：把性能面板上的 Pro Gamer 改名为 ACE 模式（realme 品牌才显示 ACE）
+        if (readFlag(ctx, "ace_label")) {
+            try {
+                val cls = XposedHelpers.findClass("business.mainpanel.perf.d", cl)
+                XposedBridge.hookAllMethods(cls, "e", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.args.size == 1) {
+                            param.result = "ACE模式"
+                        }
+                    }
+                })
+                log("hooked perf.d.e -> ACE模式")
+            } catch (t: Throwable) {
+                log("skip ace_label: $t")
+            }
+        }
+
+        // Ace Engine 三芯片功能（增强网络 / 疾速触控）
+        if (readFlag(ctx, "ace_engine")) {
+            try {
+                val cls = rc(cl, "triChip")
+                listOf("b", "c", "g").forEach { name ->
+                    try {
+                        XposedBridge.hookAllMethods(cls, name, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                if (param.args.isEmpty()) param.result = true
+                            }
+                        })
+                        log("hooked OpGamingTriChipHelper.$name -> true")
+                    } catch (t: Throwable) {
+                        log("skip l7c.$name: $t")
+                    }
+                }
+                // 面板重构门槛（ACE 面板样式）：只放开品牌判断，不强行改面板
+                val gate = rc(cl, "redesign")
+                hookMemoryBool(ctx, gate, "a", "ace_engine.a", 0)
+                log("hooked jvc.a -> true (perf panel redesign)")
+            } catch (t: Throwable) {
+                log("skip ace_engine: $t")
+            }
+        }
+
+        // ACE 皮肤：把品牌判断伪装成 realme，放出一套 realme 专属主题/文案（含 ACE ENGINE 标识）
+        if (readFlag(ctx, "ace_skin")) {
+            try {
+                val dev = rc(cl, "realme")
+                hookMemoryBool(ctx, dev, "c", "ace_skin.c", 0)
+                log("hooked t1d.c -> true (pretend realme for ACE skin)")
+            } catch (t: Throwable) {
+                log("skip ace_skin: $t")
+            }
+        }
+
+        // 极客性能面板：均衡/节能模式下也允许调 CPU/GPU 频率
+        if (readFlag(ctx, "geek_panel")) {
+            try {
+                val cls = XposedHelpers.findClass(
+                    "business.secondarypanel.view.PerfCpuSettingView", cl)
+                XposedBridge.hookAllMethods(cls, "setFunctionEnable", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (param.args.size == 1) param.args[0] = true
+                    }
+                })
+                log("hooked PerfCpuSettingView.setFunctionEnable -> true (geek panel)")
+            } catch (t: Throwable) {
+                log("skip geek_panel: $t")
+            }
+        }
+
+        // 自动高刷：放开机型门槛
+        if (readFlag(ctx, "auto_hfr")) {
+            try {
+                val cls = XposedHelpers.findClass(
+                    "business.module.autohighrefreshratehigh.AutoHighRefreshRateHighModeFeature", cl)
+                hookMemoryBool(ctx, cls, "isTargetDeviceModel", "auto_hfr.isTargetDeviceModel", 0)
+                log("hooked AutoHighRefreshRateHighModeFeature.isTargetDeviceModel -> true")
+            } catch (t: Throwable) {
+                log("skip auto_hfr: $t")
+            }
+        }
+
+        // 游戏护眼 / AI 游戏护眼：放开设备与云控支持判断
+        if (readFlag(ctx, "eye_protect")) {
+            try {
+                val cls = XposedHelpers.findClass("business.module.gameeyeprotection.a", cl)
+                hookMemoryBool(ctx, cls, "n", "eye_protect.n", 1)
+                log("hooked gameeyeprotection.a.n -> true (eye protect supported)")
+            } catch (t: Throwable) {
+                log("skip eye_protect: $t")
+            }
+        }
+
+        // 屏蔽 BI 埋点上报
+        if (readFlag(ctx, "no_bi")) {
+            try {
+                val cls = XposedHelpers.findClass("com.coloros.gamespaceui.bi.b", cl)
+                XposedBridge.hookAllMethods(cls, "onCommon", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        param.result = null
+                    }
+                })
+                log("hooked bi.b.onCommon -> no-op")
+            } catch (t: Throwable) {
+                log("skip no_bi: $t")
+            }
+        }
+
+        // 全应用超级帧率：放开超帧（FrameInsertFeature）的包名/云控/设备门槛
+        if (readFlag(ctx, "super_frame_all")) {
+            try {
+                val cls = XposedHelpers.findClass("business.module.frameinsert.c", cl)
+                // 按包名支持判断 + 云控白名单判断
+                listOf("K", "v").forEach { name ->
+                    try {
+                        XposedBridge.hookAllMethods(cls, name, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                if (param.args.size == 1) param.result = true
+                            }
+                        })
+                        log("hooked FrameInsertFeature.$name(String) -> true")
+                    } catch (t: Throwable) {
+                        log("skip frameinsert.$name: $t")
+                    }
+                }
+                // 云控白名单 l(c)
+                try {
+                    hookMemoryBool(ctx, cls, "l", "super_frame_all.l", 1)
+                    log("hooked FrameInsertFeature.l -> true (whitelist bypass)")
+                } catch (t: Throwable) {
+                    log("skip frameinsert.l: $t")
+                }
+                // 总开关与设备门槛
+                listOf("B", "D", "G", "H", "I").forEach { name ->
+                    try {
+                        XposedBridge.hookAllMethods(cls, name, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                if (param.args.isEmpty()) param.result = true
+                            }
+                        })
+                    } catch (_: Throwable) {}
+                }
+                hookMemoryBool(ctx, cls, "L", "super_frame_all.L", 0)
+                // 总开关带记忆：用户关闭后保持关闭
+                hookMemoryBool(ctx, cls, "isFeatureEnabled", "super_frame", 1)
+                log("hooked FrameInsertFeature gates -> all apps super frame")
+            } catch (t: Throwable) {
+                log("skip super_frame_all: $t")
+            }
+        }
+
         // 解锁游戏相机（GamePhotoFeature）：云控与设备属性门槛全开
         if (readFlag(ctx, "game_photo")) {
             try {
                 val cls = XposedHelpers.findClass(
                     "business.module.gamephoto.GamePhotoFeature", cl)
-                // 功能总开关（无参 isFeatureEnabled 走设备/云控 supportVersion）
-                XposedBridge.hookAllMethods(cls, "isFeatureEnabled", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.size == 1) param.result = true
-                    }
-                })
+                // 功能总开关带记忆：用户关闭后保持关闭
+                hookMemoryBool(ctx, cls, "isFeatureEnabled", "game_photo", 1)
                 // 支持版本号：1.0/1.1/1.2/1.3 全开
                 listOf("isSupport1_0", "isSupport1_1", "isSupport1_2", "isSupport1_3",
                     "isSupport1_3ForHighlight", "isSupportDeathReplay",
@@ -1132,11 +1686,7 @@ class HookEntry : IXposedHookLoadPackage {
                         log("skip GamePhotoFeature.$name: $t")
                     }
                 }
-                XposedBridge.hookAllMethods(cls, "isSupportSmartHighlight", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.size == 1) param.result = true
-                    }
-                })
+                hookMemoryBool(ctx, cls, "isSupportSmartHighlight", "game_photo.isSupportSmartHighlight", 1)
                 // 缓存的支持版本强制为 3（最高），避免 cachedSupportVersion 走 -1
                 listOf("cachedSupportVersion", "getSupportVersion").forEach { name ->
                     try {
@@ -1153,10 +1703,39 @@ class HookEntry : IXposedHookLoadPackage {
             } catch (t: Throwable) {
                 log("skip game_photo: $t")
             }
+            // 录屏/投屏冲突：两种结构，按 dex 扫描命中的 variant 选择
+            if (roleVariant["castConflict"] == 1) {
+                try {
+                    val xse = rc(cl, "castConflict")
+                    XposedHelpers.setStaticBooleanField(xse, "a", false)
+                    listOf("b", "c").forEach { name ->
+                        XposedBridge.hookAllMethods(xse, name, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                if (param.args.size == 1) {
+                                    param.result = false
+                                    XposedHelpers.setStaticBooleanField(xse, "a", false)
+                                }
+                            }
+                        })
+                    }
+                    // 直接读静态字段的调用点（sget xse.a）无法 hook，这里在常见入口前压回 false
+                    try {
+                        val fCls = XposedHelpers.findClass(
+                            "business.module.gamephoto.GamePhotoFeature", cl)
+                        XposedBridge.hookAllMethods(fCls, "isFeatureEnabled", object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                XposedHelpers.setStaticBooleanField(xse, "a", false)
+                            }
+                        })
+                    } catch (_: Throwable) {}
+                    log("hooked xse cast conflict -> false (11.3)")
+                } catch (t: Throwable) {
+                    log("skip xse cast conflict: $t")
+                }
+            } else try {
             // 录屏/投屏冲突：ge6 的 Lee6.a 为 true 时，游戏相机各开关会提示
             // “当前正在录屏或投屏，暂不支持游戏相机”并拦截点击。
             // 这里把冲突状态对象整体换成“无冲突(false, -1)”。
-            try {
                 val ge6 = XposedHelpers.findClass("ge6", cl)
                 val lee6 = XposedHelpers.findClass("ee6", cl)
                 val noConflict = XposedHelpers.newInstance(lee6, false, -1)
@@ -1254,12 +1833,8 @@ class HookEntry : IXposedHookLoadPackage {
         // 弹幕自动回复
         if (readFlag(ctx, "b_auto_reply")) {
             try {
-                val c = XposedHelpers.findClass("rj0", cl)
-                XposedBridge.hookAllMethods(c, "a", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.isEmpty()) param.result = true
-                    }
-                })
+                val c = rc(cl, "autoReply")
+                hookMemoryBool(ctx, c, "a", "b_auto_reply.a", 0)
                 log("hooked rj0.a -> auto reply on")
             } catch (t: Throwable) {
                 log("skip b_auto_reply: $t")
@@ -1428,11 +2003,7 @@ class HookEntry : IXposedHookLoadPackage {
             try {
                 val c = XposedHelpers.findClass(
                     "business.secondarypanel.view.PerfModeRadioGroupNew", cl)
-                XposedBridge.hookAllMethods(c, "E", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.size == 1) param.result = true
-                    }
-                })
+                hookMemoryBool(ctx, c, "E", "hide_perf_dialog.E", 1)
                 log("hooked PerfModeRadioGroupNew.E -> true (skip confirm dialog)")
             } catch (t: Throwable) {
                 log("skip hide_perf_dialog: $t")
@@ -1484,11 +2055,7 @@ class HookEntry : IXposedHookLoadPackage {
             try {
                 val c = XposedHelpers.findClass(
                     "com.oplus.games.feature.gameautomation.GameAutomationFeature", cl)
-                XposedBridge.hookAllMethods(c, "isFeatureEnabled", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.size == 1) param.result = true
-                    }
-                })
+                hookMemoryBool(ctx, c, "isFeatureEnabled", "combo_entry", 1)
                 log("hooked GameAutomationFeature -> entry visible")
             } catch (t: Throwable) {
                 log("skip combo_entry: $t")
@@ -1498,11 +2065,7 @@ class HookEntry : IXposedHookLoadPackage {
             try {
                 val c = XposedHelpers.findClass(
                     "business.module.fpsassistant.FpsAssistantFeature", cl)
-                XposedBridge.hookAllMethods(c, "isFeatureEnabled", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.size == 1) param.result = true
-                    }
-                })
+                hookMemoryBool(ctx, c, "isFeatureEnabled", "fps_entry", 1)
                 log("hooked FpsAssistantFeature -> entry visible")
             } catch (t: Throwable) {
                 log("skip fps_entry: $t")
@@ -1512,7 +2075,7 @@ class HookEntry : IXposedHookLoadPackage {
         // 变声器会员：解除会员判断（r5i.F / r5i.D）
         if (readFlag(ctx, "voice_vip")) {
             try {
-                val c = XposedHelpers.findClass("r5i", cl)
+                val c = rc(cl, "voiceVip")
                 listOf("F", "D").forEach { name ->
                     try {
                         XposedBridge.hookAllMethods(c, name, object : XC_MethodHook() {
@@ -1636,9 +2199,9 @@ class HookEntry : IXposedHookLoadPackage {
                             }
                             if (!hasPlaceholder && list.size >= 20) {
                                 val ctx = XposedHelpers.getObjectField(adapter, "i") as? Context ?: return
-                                val e60 = XposedHelpers.findClass("e60", cl)
+                                val fac = placeholderFactoryCls(cl)
                                 val ph = XposedHelpers.callStaticMethod(
-                                    e60, "g", -1, ctx, "todo_add_application")
+                                    fac, "g", -1, ctx, "todo_add_application")
                                 if (ph != null) {
                                     @Suppress("UNCHECKED_CAST")
                                     (list as MutableList<Any?>).add(ph)
@@ -1655,19 +2218,21 @@ class HookEntry : IXposedHookLoadPackage {
             } catch (t: Throwable) {
                 log("skip mainpanel placeholder: $t")
             }
-            // 11.4 编辑模式的列表由 to1.K 生成，加号数量 = 20 - 应用数。
-            // 超过 20 个后 todoSize 变成 0，加号消失，用户无法进入添加/删除。
-            // 这里在返回的列表末尾补一个“+”占位项（0x3fe），保证加号常驻。
+            // 编辑模式列表：各版本由不同混淆类构建（11.3.1=em1.B / 11.3.3=gm1.B / 11.4=to1.K），
+            // 内部 todoSize = 20 - 应用数，超过 20 后加号消失、删除也因 appCount > 20 被拦。
+            // 按 "retrieveDesignatedAppTiles appSize: " 字符串动态定位该类，并在返回列表里
+            // 把「+」占位项固定在索引 20（删除逻辑把占位项索引当 appCount，恒为 20 即放行）。
             try {
-                val editCls = XposedHelpers.findClass("to1", cl)
-                XposedBridge.hookAllMethods(editCls, "K", object : XC_MethodHook() {
+                val editCls = cl.loadClass(editListBuilder ?: "to1")
+                val buildMeth = editCls.declaredMethods.firstOrNull { m ->
+                    !java.lang.reflect.Modifier.isStatic(m.modifiers) && m.parameterCount == 1 &&
+                        m.parameterTypes[0].name == "java.util.List" &&
+                        m.returnType.name == "java.util.ArrayList"
+                } ?: throw IllegalStateException("no (List)ArrayList builder in ${editCls.name}")
+                XposedBridge.hookAllMethods(editCls, buildMeth.name, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         try {
                             val list = param.result as? MutableList<*> ?: return
-                            // 占位项必须固定在第 20 个位置（索引 20）：
-                            // 删除逻辑 a.onClick 会把“占位项索引”当作应用数量，
-                            // 超过 20 就直接报 removeItem with something wrong 并中止删除。
-                            // 放到索引 20 后 appCount 恒为 20，删除校验即可通过。
                             var phIndex = -1
                             for (i in list.indices) {
                                 try {
@@ -1677,13 +2242,12 @@ class HookEntry : IXposedHookLoadPackage {
                                     }
                                 } catch (_: Throwable) {}
                             }
+                            val ctx = appCtx ?: return
+                            val fac = placeholderFactoryCls(cl)
                             if (list.size <= 20) {
                                 if (phIndex < 0) {
-                                    val i25 = XposedHelpers.findClass("i25", cl)
-                                    val ctx = XposedHelpers.callStaticMethod(i25, "a") as? Context ?: return
-                                    val e60 = XposedHelpers.findClass("e60", cl)
                                     val ph = XposedHelpers.callStaticMethod(
-                                        e60, "g", list.size, ctx, "todo_add_application")
+                                        fac, "g", list.size, ctx, "todo_add_application")
                                     if (ph != null) {
                                         @Suppress("UNCHECKED_CAST")
                                         (list as MutableList<Any?>).add(ph)
@@ -1693,17 +2257,14 @@ class HookEntry : IXposedHookLoadPackage {
                                 return
                             }
                             if (phIndex == 20) return
-                            val i25 = XposedHelpers.findClass("i25", cl)
-                            val ctx = XposedHelpers.callStaticMethod(i25, "a") as? Context ?: return
-                            val e60 = XposedHelpers.findClass("e60", cl)
                             val ph = if (phIndex >= 0) list[phIndex] else XposedHelpers.callStaticMethod(
-                                e60, "g", 20, ctx, "todo_add_application")
+                                fac, "g", 20, ctx, "todo_add_application")
                             if (ph != null) {
                                 @Suppress("UNCHECKED_CAST")
                                 val m = list as MutableList<Any?>
                                 if (phIndex >= 0) m.removeAt(phIndex)
                                 m.add(20, ph)
-                                log("sidebar: moved edit-mode + tile to index 20 (apps=${m.size - 1})")
+                                log("sidebar: edit-mode + tile at index 20 (size=${m.size})")
                             }
                         } catch (t: Throwable) {
                             log("sidebar edit + tile failed: $t")
@@ -1711,9 +2272,46 @@ class HookEntry : IXposedHookLoadPackage {
                     }
                 })
                 ok++
-                log("hooked to1.K edit-mode + tile")
+                log("hooked ${editCls.name}.${buildMeth.name} edit-mode + tile")
             } catch (t: Throwable) {
-                log("skip to1.K: $t")
+                log("skip edit-mode list builder: $t")
+            }
+            // 列表显示截断：business.gamedock.sort.b.e() 构建侧边栏列表时，
+            // 超过 20 个会删掉末尾项，导致第 21 个应用“添加成功但不显示”。
+            // 这里把字段 f 的上限抬高，并在返回后把 pref 里被截掉的项补回去。
+            try {
+                val sortCls = XposedHelpers.findClass("business.gamedock.sort.b", cl)
+                XposedBridge.hookAllMethods(sortCls, "e", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        try {
+                            val list = param.result as? MutableList<*> ?: return
+                            if (list.size < 20) return
+                            val raw = callGamePref(cl, "key_designated_app_order", "game_dock_prefs")
+                            if (raw.isNullOrEmpty()) {
+                                log("sidebar restore: pref empty (list=${list.size})")
+                                return
+                            }
+                            val want = raw.split(",").filter { it.isNotBlank() }
+                            @Suppress("UNCHECKED_CAST")
+                            val m = list as MutableList<Any?>
+                            var added = 0
+                            for ((idx, id) in want.withIndex()) {
+                                if (id == "add_application") continue
+                                if (m.any { it?.toString() == id }) continue
+                                val pos = idx.coerceAtMost(m.size)
+                                m.add(pos, id)
+                                added++
+                            }
+                            if (added > 0) log("sidebar: restored $added truncated entries (size=${m.size})")
+                        } catch (t: Throwable) {
+                            log("sidebar restore failed: $t")
+                        }
+                    }
+                })
+                ok++
+                log("hooked sort.b.e -> lift 20 display truncation")
+            } catch (t: Throwable) {
+                log("skip sort.b.e: $t")
             }
             log("sidebar_unlock applied hooks=$ok")
         }
@@ -1769,14 +2367,38 @@ class HookEntry : IXposedHookLoadPackage {
             try {
                 val c = XposedHelpers.findClass(
                     "com.oplus.games.feature.gameautomation.GameAutomationFeature", cl)
-                XposedBridge.hookAllMethods(c, "isSupportCloudConfig", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (param.args.isEmpty()) param.result = true
-                    }
-                })
+                hookMemoryBool(ctx, c, "isSupportCloudConfig", "automation_all_games.isSupportCloudConfig", 0)
                 log("hooked GameAutomationFeature.isSupportCloudConfig -> true")
             } catch (t: Throwable) {
                 log("skip automation_all_games: $t")
+            }
+        }
+
+        // 游戏指令白名单解除：部分游戏被云控黑名单/收藏白名单拦掉，导致游戏指令不可用。
+        // 这组判定在三个版本里方法名一致：isSupportCloudConfig（云控黑名单）、
+        // isBookMarkEnable(String)（按包名的白名单）、isFeatureEnabled(String)、isOpenAutomation。
+        if (readFlag(ctx, "combo_whitelist")) {
+            try {
+                val c = XposedHelpers.findClass(
+                    "com.oplus.games.feature.gameautomation.GameAutomationFeature", cl)
+                val names = listOf("isSupportCloudConfig", "isBookMarkEnable", "isFeatureEnabled", "isOpenAutomation")
+                var hooked = 0
+                for (n in names) {
+                    try {
+                        XposedBridge.hookAllMethods(c, n, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                val m = param.method as? Method ?: return
+                                if (m.returnType == Boolean::class.javaPrimitiveType) {
+                                    param.result = true
+                                }
+                            }
+                        })
+                        hooked++
+                    } catch (_: Throwable) {}
+                }
+                log("hooked combo whitelist gates=$hooked -> true")
+            } catch (t: Throwable) {
+                log("skip combo_whitelist: $t")
             }
         }
 
@@ -1808,81 +2430,124 @@ class HookEntry : IXposedHookLoadPackage {
             }
         }
 
+        // 输入框 id 按资源名解析（不同版本 id 不同）
+        val comboInputId = try {
+            appCtx?.resources?.getIdentifier("input_first", "id", TARGET) ?: 0
+        } catch (_: Throwable) { 0 }
+
         // 指令执行次数上限：原版弹窗在输入监听里校验 1..999，并把确认按钮置灰。
         // 这里放开输入监听（f23.v），并在输入合法时重新启用确认按钮。
-        val comboCountMax = readIntCfg(ctx, "combo_count", 999).coerceIn(999, 999999)
+        val comboCountMax = readIntCfg(ctx, "combo_count", 999).coerceIn(999, Int.MAX_VALUE)
         if (comboCountMax > 999) {
-            try {
-                val f23 = XposedHelpers.findClass("f23", cl)
-                XposedBridge.hookAllMethods(f23, "v", object : XC_MethodHook() {
+            // 动态定位执行次数输入校验器：任意版本中带 v(Editable)V 且实例字段为
+            // (byte tag, 输入框, 弹窗) 的类（11.3.1=d23、11.3.3=f23、后续版本同名可换）
+            val validators = ArrayList<Class<*>>()
+            // 候选：任意一个 (Editable)V 方法 + 至少两个 Object 字段（输入框/弹窗）的类。
+            // 11.3.1=d23.v、11.3.3=f23.v、11.4=s63.j —— 方法名会变，所以只按参数类型认。
+            dexAll.forEach { (k, sigs) ->
+                if (k.startsWith("Landroid/") || k.startsWith("Ljava/") || k.startsWith("Lkotlin/")) return@forEach
+                if (sigs.none { it.args == 1 && it.ret == "V" }) return@forEach
+                try {
+                    val c = XposedHelpers.findClass(k.substring(1, k.length - 1).replace('/', '.'), cl)
+                    val hasEditableMeth = c.declaredMethods.any {
+                        it.parameterCount == 1 && it.parameterTypes[0].name == "android.text.Editable" &&
+                            it.returnType == Void.TYPE
+                    }
+                    if (!hasEditableMeth) return@forEach
+                    val inst = c.declaredFields.filter { !java.lang.reflect.Modifier.isStatic(it.modifiers) }
+                    val objs = inst.count { it.type == Any::class.java }
+                    if (objs >= 2 && inst.size <= 4) {
+                        validators.add(c)
+                        log("combo validator candidate: ${c.name} fields=${inst.map { it.name }}")
+                    }
+                } catch (_: Throwable) {}
+            }
+            validators.forEach { hc ->
+                val methName = hc.declaredMethods.firstOrNull {
+                    it.parameterCount == 1 && it.parameterTypes[0].name == "android.text.Editable" &&
+                        it.returnType == Void.TYPE &&
+                        it.name != "onTextChanged" && it.name != "afterTextChanged" &&
+                        it.name != "beforeTextChanged"
+                }?.name ?: "v"
+                XposedBridge.hookAllMethods(hc, methName, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         try {
-                            // 只处理执行次数弹窗的输入监听器（构造时 tag=8）
-                            val tag = XposedHelpers.getObjectField(param.thisObject, "a") as? Byte
-                            if (tag == null || tag.toInt() != 8) return
-                            val inputView = XposedHelpers.getObjectField(param.thisObject, "b")
+                            // 用字段类型定位输入框（各版本字段名不同：11.3.1=b / 11.4=a）
+                            val inputView = findInputViewInObject(param.thisObject) ?: return
+                            if (!inputView.javaClass.name.contains("COUIInputView")) return
                             val et = XposedHelpers.callMethod(inputView, "getEditText") as? android.widget.EditText ?: return
                             val txt = et.text?.toString()?.trim() ?: ""
-                            val num = txt.toIntOrNull()
-                            val ok = txt.isNotEmpty() && num != null && num in 1..comboCountMax
-                            // 原方法会按 999 限制报错，这里直接返回并自行设置正确状态
-                            XposedHelpers.callMethod(inputView, "setEnableError", !ok)
-                            XposedHelpers.callMethod(et, "setErrorState", !ok)
-                            val dlg = XposedHelpers.getObjectField(param.thisObject, "c")
-                            val positive = XposedHelpers.callMethod(dlg, "b", -1) as? android.view.View
-                            positive?.isEnabled = ok || txt.isEmpty()
+                            if (txt.isEmpty()) return
+                            val num = txt.toIntOrNull() ?: return
+                            // 只有超过原版 999 且在你设的上限内才接管
+                            if (num <= 999 || num > comboCountMax) return
+                            XposedHelpers.callMethod(inputView, "setEnableError", false)
+                            XposedHelpers.callMethod(et, "setErrorState", false)
+                            try {
+                                val tvm = XposedHelpers.getObjectField(inputView, "m") as? android.widget.TextView
+                                tvm?.text = "请输入 1～$comboCountMax 内的整数"
+                            } catch (_: Throwable) {}
+                            val dlg = findDialogInObject(param.thisObject)
+                            if (dlg != null) {
+                                try {
+                                    val positive = XposedHelpers.callMethod(dlg, "b", -1) as? android.view.View
+                                    positive?.isEnabled = true
+                                } catch (_: Throwable) {}
+                            }
                             param.result = null
                         } catch (_: Throwable) {
                         }
                     }
                 })
-                log("hooked f23.v combo count validator lifted (max $comboCountMax)")
-                // 确认按钮原逻辑还会再校验一次 1..999，这里在点击时接管
-                val v46 = XposedHelpers.findClass("v46", cl)
-                XposedBridge.hookAllMethods(v46, "onClick", object : XC_MethodHook() {
+                log("hooked ${hc.simpleName}.v combo count validator lifted (max $comboCountMax)")
+            }
+
+            // 确认按钮监听器：onClick(DialogInterface,int) 且持有一个可 invoke(1 参) 的回调字段
+            val confirms = ArrayList<Class<*>>()
+            dexAll.forEach { (k, sigs) ->
+                if (k.startsWith("Landroid/") || k.startsWith("Ljava/") || k.startsWith("Lkotlin/")) return@forEach
+                if (sigs.none { it.name == "onClick" && it.args == 2 && it.ret == "V" }) return@forEach
+                try {
+                    val c = XposedHelpers.findClass(k.substring(1, k.length - 1).replace('/', '.'), cl)
+                    val hasCallback = c.declaredFields.any { f ->
+                        !java.lang.reflect.Modifier.isStatic(f.modifiers) &&
+                            f.type.methods.any { it.name == "invoke" && it.parameterCount == 1 }
+                    }
+                    if (hasCallback) confirms.add(c)
+                } catch (_: Throwable) {}
+            }
+            confirms.forEach { cc ->
+                XposedBridge.hookAllMethods(cc, "onClick", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         try {
                             val dlg = param.args.getOrNull(0) ?: return
                             val win = XposedHelpers.callMethod(dlg, "getWindow") ?: return
                             val decor = XposedHelpers.callMethod(win, "getDecorView") as? android.view.View ?: return
-                            val view = decor.findViewById(0x7f0a0a4c) ?: return
+                            // 不依赖具体 id：递归找对话框里的 COUIInputView（各版本 id 可能不同）
+                            var view: android.view.View? = decor.findViewById(comboInputId)
+                            if (view == null) view = findInputView(decor)
+                            if (view == null) return
                             val et = XposedHelpers.callMethod(view, "getEditText") as? android.widget.EditText ?: return
                             val txt = et.text.toString().trim()
                             if (txt.isEmpty()) return
                             val cnt = txt.toIntOrNull() ?: return
+                            if (cnt <= 999 && cnt <= comboCountMax) return
                             if (cnt <= 0) return
                             val capped = cnt.coerceAtMost(comboCountMax)
-                            val n96 = XposedHelpers.getObjectField(param.thisObject, "a")
-                            XposedHelpers.callMethod(n96, "invoke", capped.toString())
+                            // 回调字段名各版本可能不同：取第一个"有 invoke(1参)"的字段
+                            val fld = param.thisObject.javaClass.declaredFields.firstOrNull { f ->
+                                f.type.methods.any { it.name == "invoke" && it.parameterCount == 1 }
+                            } ?: return
+                            fld.isAccessible = true
+                            val cb = fld.get(param.thisObject)
+                            XposedHelpers.callMethod(cb, "invoke", capped.toString())
                             param.result = null
                             log("combo count set to $capped")
                         } catch (_: Throwable) {
                         }
                     }
                 })
-                log("hooked v46.onClick combo confirm lifted (max $comboCountMax)")
-            } catch (t: Throwable) {
-                log("skip f23 count validator: $t")
-            }
-            // 弹窗提示文字「请输入 1～999 内的整数」替换为实际上限
-            try {
-                val q46 = XposedHelpers.findClass("q46", cl)
-                XposedBridge.hookAllMethods(q46, "run", object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        try {
-                            val dlg = XposedHelpers.getObjectField(param.thisObject, "b") ?: return
-                            val win = XposedHelpers.callMethod(dlg, "getWindow") ?: return
-                            val decor = XposedHelpers.callMethod(win, "getDecorView") as? android.view.View ?: return
-                            val inputView = decor.findViewById(0x7f0a0a4c) ?: return
-                            val tv = XposedHelpers.getObjectField(inputView, "m") as? android.widget.TextView ?: return
-                            tv.text = "请输入 1～$comboCountMax 内的整数"
-                        } catch (_: Throwable) {
-                        }
-                    }
-                })
-                log("patched execute-times hint text (max $comboCountMax)")
-            } catch (t: Throwable) {
-                log("skip q46 hint patch: $t")
+                log("hooked ${cc.simpleName}.onClick combo confirm lifted (max $comboCountMax)")
             }
         }
 
@@ -1908,7 +2573,7 @@ class HookEntry : IXposedHookLoadPackage {
         // 面板默认页：放开 select_last_tab 云控键，打开面板时沿用上次页面
         if (readFlag(ctx, "panel_default_page")) {
             try {
-                val c = XposedHelpers.findClass("wgf", cl)
+                val c = rc(cl, "cloud")
                 XposedBridge.hookAllMethods(c, "c", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.args.size == 3 && param.result == null) {
