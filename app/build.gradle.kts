@@ -13,11 +13,11 @@ android {
     buildToolsVersion = "37.0.0"
 
     defaultConfig {
-        applicationId = "dev.gameassistant.gameshook"
+        applicationId = "io.github.dayuan531.gameshook"
         minSdk = 33
         targetSdk = 36
-        versionCode = 57
-        versionName = "4.6.9"
+        versionCode = 58
+        versionName = "4.7.0"
     }
 
     // 签名信息从 local.properties 或环境变量读取，避免把 keystore 与密码提交到仓库

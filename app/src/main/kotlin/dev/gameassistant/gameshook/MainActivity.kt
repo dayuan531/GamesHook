@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.defaultMinSize
@@ -159,6 +160,7 @@ import top.yukonga.miuix.kmp.icon.symbol.BeastMode
 import top.yukonga.miuix.kmp.icon.symbol.More
 import top.yukonga.miuix.kmp.icon.symbol.MagicClone
 import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.Search
 import top.yukonga.miuix.kmp.icon.symbol.Notifications
 import top.yukonga.miuix.kmp.icon.symbol.Settings
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
@@ -256,30 +258,30 @@ private fun GamesHookRoot(prefs: SharedPreferences) {
                 page = page,
                 onPage = { page = it },
                 navStyle = navStyle,
-                onNavStyle = { navStyle = it; prefs.edit().putInt("nav_style", it).apply() },
+                onNavStyle = { navStyle = it; prefs.edit().putInt("nav_style", it).commit() },
                 navDisplay = navDisplay,
-                onNavDisplay = { navDisplay = it; prefs.edit().putInt("nav_display", it).apply() },
+                onNavDisplay = { navDisplay = it; prefs.edit().putInt("nav_display", it).commit() },
                 subPage = subPage,
                 onSubPage = { subPage = it },
                 gameScroll = gameScroll,
                 settingsScroll = settingsScroll,
                 themeScroll = themeScroll,
                 themeMode = modeIdx,
-                onThemeMode = { modeIdx = it; prefs.edit().putInt("theme_mode", it).apply() },
+                onThemeMode = { modeIdx = it; prefs.edit().putInt("theme_mode", it).commit() },
                 monet = monet,
-                onMonet = { monet = it; prefs.edit().putBoolean("theme_monet", it).apply() },
+                onMonet = { monet = it; prefs.edit().putBoolean("theme_monet", it).commit() },
                 themeSeed = seedColor,
-                onThemeSeed = { seedColor = it; prefs.edit().putInt("theme_seed", it).apply() },
+                onThemeSeed = { seedColor = it; prefs.edit().putInt("theme_seed", it).commit() },
                 themeStyle = styleIdx,
-                onThemeStyle = { styleIdx = it; prefs.edit().putInt("theme_style", it).apply() },
+                onThemeStyle = { styleIdx = it; prefs.edit().putInt("theme_style", it).commit() },
                 themeSpec = specIdx,
-                onThemeSpec = { specIdx = it; prefs.edit().putInt("theme_spec", it).apply() },
+                onThemeSpec = { specIdx = it; prefs.edit().putInt("theme_spec", it).commit() },
                 onResetTheme = {
                     modeIdx = 0; monet = false; seedColor = 0; styleIdx = 0; specIdx = 0
                     prefs.edit()
                         .putInt("theme_mode", 0).putBoolean("theme_monet", false)
                         .putInt("theme_seed", 0).putInt("theme_style", 0).putInt("theme_spec", 0)
-                        .apply()
+                        .commit()
                 },
             )
             // 颜色切换：新配色从左上角以圆形扩散溢满全屏
@@ -354,6 +356,7 @@ private fun GamesHookUi(
     var perfLabel by remember { mutableStateOf(prefs.getString("perf_label", "esports") ?: "esports") }
     var testText by remember { mutableStateOf("") }
     var showRestartConfirm by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
     var barrageExt by remember { mutableStateOf(prefs.getBoolean("barrage_ext", false)) }
     var barragePkgs by remember {
         mutableStateOf(prefs.getStringSet("barrage_pkgs", emptySet()) ?: emptySet())
@@ -446,6 +449,13 @@ private fun GamesHookUi(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showSearch = true; uiLog("search icon clicked") }) {
+                        Icon(
+                            painter = rememberSymbolPainter(MiuixIcons.Symbol.Search),
+                            contentDescription = "搜索功能",
+                            tint = MiuixTheme.colorScheme.onSurface,
+                        )
+                    }
                     IconButton(onClick = { showRestartConfirm = true; uiLog("restart icon clicked") }) {
                         Icon(
                             painter = rememberSymbolPainter(MiuixIcons.Symbol.Refresh),
@@ -508,9 +518,9 @@ private fun GamesHookUi(
                                 0 -> GameAssistantPage(prefs, enabled, modeLabel, perfLabel, testText,
                                     bottomPad = if (navStyle == 0) 88.dp else 84.dp,
                                     scrollState = gameScroll,
-                                    onEnabled = { enabled = it; prefs.edit().putBoolean("enabled", it).apply(); syncSettingsToSystem(it, modeLabel == "burn", perfLabel) },
-                                    onMode = { burn -> modeLabel = if (burn) "burn" else "x"; prefs.edit().putBoolean("burn_mode", burn).apply(); syncSettingsToSystem(enabled, burn, perfLabel) },
-                                    onPerf = { label -> perfLabel = label; prefs.edit().putString("perf_label", label).apply(); syncSettingsToSystem(enabled, modeLabel == "burn", label) },
+                                    onEnabled = { enabled = it; prefs.edit().putBoolean("enabled", it).commit(); syncSettingsToSystem(it, modeLabel == "burn", perfLabel) },
+                                    onMode = { burn -> modeLabel = if (burn) "burn" else "x"; prefs.edit().putBoolean("burn_mode", burn).commit(); syncSettingsToSystem(enabled, burn, perfLabel) },
+                                    onPerf = { label -> perfLabel = label; prefs.edit().putString("perf_label", label).commit(); syncSettingsToSystem(enabled, modeLabel == "burn", label) },
                                     onTestText = { testText = it },
                                 )
                                 1 -> FeatureOnePage(
@@ -519,14 +529,14 @@ private fun GamesHookUi(
                                     extEnabled = barrageExt,
                                     onExtEnabled = { v ->
                                         barrageExt = v
-                                        prefs.edit().putBoolean("barrage_ext", v).apply()
+                                        prefs.edit().putBoolean("barrage_ext", v).commit()
                                         uiLog("barrage_ext -> $v")
                                         scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                                     },
                                     selectedPkgs = barragePkgs,
                                     onSelectedPkgs = { set ->
                                         barragePkgs = set
-                                        prefs.edit().putStringSet("barrage_pkgs", set).apply()
+                                        prefs.edit().putStringSet("barrage_pkgs", set).commit()
                                         uiLog("barrage_pkgs -> ${set.size}")
                                         scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                                     },
@@ -607,7 +617,7 @@ private fun GamesHookUi(
                             selectedIds = unlockIds,
                             onSelectedIds = { set ->
                                 unlockIds = set
-                                prefs.edit().putStringSet("unlock_ids", set).apply()
+                                prefs.edit().putStringSet("unlock_ids", set).commit()
                                 uiLog("unlock_ids -> ${set.size}")
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
@@ -639,34 +649,34 @@ private fun GamesHookUi(
                             entryEnabled = bStyleEntry,
                             onEntryEnabled = { v ->
                                 bStyleEntry = v
-                                prefs.edit().putBoolean("bstyle_entry", v).apply()
+                                prefs.edit().putBoolean("bstyle_entry", v).commit()
                                 uiLog("bstyle_entry -> $v")
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             onEnabled = { v ->
                                 bStyleOn = v
-                                prefs.edit().putBoolean("bstyle_on", v).apply()
+                                prefs.edit().putBoolean("bstyle_on", v).commit()
                                 uiLog("bstyle_on -> $v")
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             onAlpha = { v ->
                                 bAlpha = v
-                                prefs.edit().putInt("b_alpha", v).apply()
+                                prefs.edit().putInt("b_alpha", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             onCount = { v ->
                                 bCount = v
-                                prefs.edit().putInt("b_count", v).apply()
+                                prefs.edit().putInt("b_count", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             onSpeed = { v ->
                                 bSpeed = v
-                                prefs.edit().putInt("b_speed", v).apply()
+                                prefs.edit().putInt("b_speed", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             onBackground = { v ->
                                 bBg = v
-                                prefs.edit().putBoolean("b_bg", v).apply()
+                                prefs.edit().putBoolean("b_bg", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                         )
@@ -691,80 +701,80 @@ private fun GamesHookUi(
                             cloudAll = cloudAll,
                             onCloudAll = { v ->
                                 cloudAll = v
-                                prefs.edit().putBoolean("cloud_all", v).apply()
+                                prefs.edit().putBoolean("cloud_all", v).commit()
                                 uiLog("cloud_all -> $v")
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             noRed = noRed,
                             onNoRed = { v ->
                                 noRed = v
-                                prefs.edit().putBoolean("no_red", v).apply()
+                                prefs.edit().putBoolean("no_red", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             noPromo = noPromo,
                             onNoPromo = { v ->
                                 noPromo = v
-                                prefs.edit().putBoolean("no_promo", v).apply()
+                                prefs.edit().putBoolean("no_promo", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             forceGame = forceGame,
                             onForceGame = { v ->
                                 forceGame = v
-                                prefs.edit().putBoolean("force_game", v).apply()
+                                prefs.edit().putBoolean("force_game", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             tempLimit = tempLimit,
                             onTempLimit = { v ->
                                 tempLimit = v
-                                prefs.edit().putInt("temp_limit", v).apply()
+                                prefs.edit().putInt("temp_limit", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             tempUnlimited = tempUnlimited,
                             onTempUnlimited = { v ->
                                 tempUnlimited = v
-                                prefs.edit().putBoolean("temp_unlimited", v).apply()
+                                prefs.edit().putBoolean("temp_unlimited", v).commit()
                                 uiLog("temp_unlimited -> $v")
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             disturbCount = disturbCount,
                             onDisturbCount = { v ->
                                 disturbCount = v
-                                prefs.edit().putInt("disturb_count", v).apply()
+                                prefs.edit().putInt("disturb_count", v).commit()
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             extra = extraFlags,
                             onExtra = { k, v ->
                                 extraFlags = extraFlags + (k to v)
-                                prefs.edit().putBoolean(k, v).apply()
+                                prefs.edit().putBoolean(k, v).commit()
                                 uiLog("$k -> $v")
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             maxLen = bMaxLen,
-                            onMaxLen = { v -> bMaxLen = v; prefs.edit().putInt("b_max_len", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onMaxLen = { v -> bMaxLen = v; prefs.edit().putInt("b_max_len", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             shieldWords = bShieldWords,
-                            onShieldWords = { v -> bShieldWords = v; prefs.edit().putString("b_shield_words", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onShieldWords = { v -> bShieldWords = v; prefs.edit().putString("b_shield_words", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             batterCount = batterCount,
-                            onBatterCount = { v -> batterCount = v; prefs.edit().putInt("batter_count", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onBatterCount = { v -> batterCount = v; prefs.edit().putInt("batter_count", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             batterInterval = batterInterval,
-                            onBatterInterval = { v -> batterInterval = v; prefs.edit().putInt("batter_interval", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onBatterInterval = { v -> batterInterval = v; prefs.edit().putInt("batter_interval", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             batterLong = batterLong,
-                            onBatterLong = { v -> batterLong = v; prefs.edit().putInt("batter_long", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onBatterLong = { v -> batterLong = v; prefs.edit().putInt("batter_long", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             comboCount = comboCount,
-                            onComboCount = { v -> comboCount = v; prefs.edit().putInt("combo_count", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onComboCount = { v -> comboCount = v; prefs.edit().putInt("combo_count", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             comboRate = comboRate,
-                            onComboRate = { v -> comboRate = v; prefs.edit().putInt("combo_rate", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onComboRate = { v -> comboRate = v; prefs.edit().putInt("combo_rate", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             floatDim = floatDim,
-                            onFloatDim = { v -> floatDim = v; prefs.edit().putInt("float_dim", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onFloatDim = { v -> floatDim = v; prefs.edit().putInt("float_dim", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             floatDelay = floatDelay,
-                            onFloatDelay = { v -> floatDelay = v; prefs.edit().putInt("float_delay", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onFloatDelay = { v -> floatDelay = v; prefs.edit().putInt("float_delay", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             panelBlurRadius = panelBlurRadius,
-                            onPanelBlurRadius = { v -> panelBlurRadius = v; prefs.edit().putInt("panel_blur_radius", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onPanelBlurRadius = { v -> panelBlurRadius = v; prefs.edit().putInt("panel_blur_radius", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             panelMaskAlpha = panelMaskAlpha,
-                            onPanelMaskAlpha = { v -> panelMaskAlpha = v; prefs.edit().putInt("panel_mask_alpha", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onPanelMaskAlpha = { v -> panelMaskAlpha = v; prefs.edit().putInt("panel_mask_alpha", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             panelGradientAlpha = panelGradientAlpha,
-                            onPanelGradientAlpha = { v -> panelGradientAlpha = v; prefs.edit().putInt("panel_gradient_alpha", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onPanelGradientAlpha = { v -> panelGradientAlpha = v; prefs.edit().putInt("panel_gradient_alpha", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             panelCornerRadius = panelCornerRadius,
-                            onPanelCornerRadius = { v -> panelCornerRadius = v; prefs.edit().putInt("panel_corner_radius", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onPanelCornerRadius = { v -> panelCornerRadius = v; prefs.edit().putInt("panel_corner_radius", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                         )
                     }
                 }
@@ -806,18 +816,18 @@ private fun GamesHookUi(
                             extra = extraFlags,
                             onExtra = { k, v ->
                                 extraFlags = extraFlags + (k to v)
-                                prefs.edit().putBoolean(k, v).apply()
+                                prefs.edit().putBoolean(k, v).commit()
                                 uiLog("$k -> $v")
                                 scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
                             },
                             panelBlurRadius = panelBlurRadius,
-                            onPanelBlurRadius = { v -> panelBlurRadius = v; prefs.edit().putInt("panel_blur_radius", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onPanelBlurRadius = { v -> panelBlurRadius = v; prefs.edit().putInt("panel_blur_radius", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             panelMaskAlpha = panelMaskAlpha,
-                            onPanelMaskAlpha = { v -> panelMaskAlpha = v; prefs.edit().putInt("panel_mask_alpha", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onPanelMaskAlpha = { v -> panelMaskAlpha = v; prefs.edit().putInt("panel_mask_alpha", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             panelGradientAlpha = panelGradientAlpha,
-                            onPanelGradientAlpha = { v -> panelGradientAlpha = v; prefs.edit().putInt("panel_gradient_alpha", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onPanelGradientAlpha = { v -> panelGradientAlpha = v; prefs.edit().putInt("panel_gradient_alpha", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                             panelCornerRadius = panelCornerRadius,
-                            onPanelCornerRadius = { v -> panelCornerRadius = v; prefs.edit().putInt("panel_corner_radius", v).apply(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
+                            onPanelCornerRadius = { v -> panelCornerRadius = v; prefs.edit().putInt("panel_corner_radius", v).commit(); scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel) },
                         )
                     }
                 }
@@ -836,6 +846,19 @@ private fun GamesHookUi(
                     navStyle = navStyle,
                     navDisplay = navDisplay,
                     backdrop = backdrop,
+                )
+            }
+
+            if (showSearch) {
+                FeatureSearchDialog(
+                    extra = extraFlags,
+                    onExtra = { k, v ->
+                        extraFlags = extraFlags + (k to v)
+                        prefs.edit().putBoolean(k, v).commit()
+                        uiLog("$k -> $v")
+                        scheduleSettingsSync(enabled, modeLabel == "burn", perfLabel)
+                    },
+                    onDismiss = { showSearch = false },
                 )
             }
 
@@ -3158,5 +3181,122 @@ private fun vibrateOnce(context: Context) {
             }
         }
     } catch (_: Throwable) {
+    }
+}
+
+/** 功能搜索：功能项元数据（key、标题、说明）。 */
+private data class FeatureMeta(val key: String, val title: String, val summary: String)
+
+private val featureMetas: List<FeatureMeta> = listOf(
+        FeatureMeta("no_barrage_click", "禁止点击弹幕", "点弹幕直接穿透到游戏，回复和屏蔽按钮也不可用"),
+        FeatureMeta("focus_notify", "全沉浸：允许下拉通知栏", "全沉浸模式下仍可下拉通知栏"),
+        FeatureMeta("focus_no_mute", "全沉浸：禁止切换静音", "进入全沉浸时不切换为静音"),
+        FeatureMeta("focus_no_dnd", "全沉浸：禁止强制免打扰", "沿用游戏免打扰设置，不屏蔽全部通知"),
+        FeatureMeta("focus_no_clean", "全沉浸：禁止清理后台", "进入赛事沉浸时不结束后台应用"),
+        FeatureMeta("focus_barrage", "全沉浸：保留弹幕通知", "进入全沉浸时不关闭弹幕"),
+        FeatureMeta("all_game_voice", "允许所有游戏变声", "解除游戏变声的白名单与云控限制"),
+        FeatureMeta("custom_skin", "解锁自定义全局皮肤", "打开游戏助手内置皮肤页（原为定制机型专用）"),
+        FeatureMeta("no_root_check", "移除 Root 检测", "让游戏滤镜等安全检测不再因 Root 拦截"),
+        FeatureMeta("low_batt_boost", "低电量仍开画质增强", "电量 ≤20% 时也放开超分 / 超帧 / 超高清"),
+        FeatureMeta("sr_frame_both", "超分与超帧同开", "解除超级分辨率与超级帧率的互斥限制"),
+        FeatureMeta("esports_focus", "解锁赛事沉浸模式", "解除设备与云控门槛"),
+        FeatureMeta("gungod_all", "枪神模式全游戏可用", "解除枪神模式的游戏白名单限制"),
+        FeatureMeta("st_anim_off", "关闭启动动画", "跳过启动动画特性初始化"),
+        FeatureMeta("float_keep", "悬浮条不自动变暗", "延长悬浮条变暗延迟（待机长时间保持）"),
+        FeatureMeta("float_click_panel", "单击悬浮条打开面板", "单击悬浮条直接打开游戏面板，这次点击不再传给下方的游戏"),
+        FeatureMeta("panel_default_page", "记住面板默认页", "打开面板时沿用上次的页面"),
+        FeatureMeta("hide_perf_dialog", "隐藏切换确认弹窗", "点选性能模式后直接切换，不弹确认窗"),
+        FeatureMeta("hide_flash_anim", "隐藏闪电启动动画", "游戏闪电启动时不再显示动画"),
+        FeatureMeta("panel_no_ad", "隐藏面板广告", "隐藏游戏助手中的面板广告位"),
+        FeatureMeta("oneplus_feat", "解锁 OnePlus 特性", "放开 OnePlus 设备专属特性"),
+        FeatureMeta("voice_vip", "解锁变声器会员", "解除变声器会员校验"),
+        FeatureMeta("combo_entry", "显示「游戏指令」入口", "在工具列表加入游戏指令入口"),
+        FeatureMeta("combo_whitelist", "解除游戏指令白名单限制", "解除云控黑名单与按游戏包名的白名单限制，所有游戏都能用游戏指令"),
+        FeatureMeta("hummingbird_anim", "强制开启一加风驰游戏内核动画", "强制开启风驰游戏内核与 hyper boost 启动动画，解除机型/高刷/能力门槛"),
+        FeatureMeta("gt_anim_block", "屏蔽真我性能引擎动画", "屏蔽真我机型进入游戏时播放的 GT 性能引擎全屏动画"),
+        FeatureMeta("music_card_whitelist", "移除音乐卡片白名单", "移除游戏侧边栏控制音乐卡片的白名单限制"),
+        FeatureMeta("panel_temp_display", "性能面板显示温度", "将性能面板顶部的电量替换为原厂温度读数"),
+        FeatureMeta("toolbar_temp_display", "工具栏显示温度", "将工具栏顶部的电量替换为原厂温度读数"),
+        FeatureMeta("dev_options_entry", "游戏助手开发者模式", "在游戏助手设置里连点版本号 5 次，打开内部调试选项"),
+        FeatureMeta("fps_entry", "显示「射击辅助」入口", "在工具列表加入辅助准星入口"),
+        FeatureMeta("focus_nav", "全沉浸：允许导航手势", "进入全沉浸时不再屏蔽导航手势和虚拟按键"),
+        FeatureMeta("focus_whitelist", "全沉浸：允许运行应用", "全沉浸下允许白名单应用正常打开"),
+        FeatureMeta("combo_alpha_zero", "允许按键完全透明", "指令和连点的按键不透明度可以调到 0"),
+        FeatureMeta("b_auto_reply", "弹幕自动回复", "开启游戏助手的弹幕自动回复"),
+        FeatureMeta("sidebar_unlock", "侧边栏应用不设上限", "解除侧边栏快捷应用最多 20 个的限制"),
+        FeatureMeta("game_photo", "解锁游戏相机", "解除设备与云控门槛，开放游戏相机全部功能"),
+        FeatureMeta("filter_vip", "解锁游戏滤镜会员", "游戏滤镜按会员处理，可自由使用"),
+        FeatureMeta("net_vip", "解锁网络加速会员", "迅游网络加速按有效会员处理"),
+        FeatureMeta("ace_label", "模式名显示为 ACE 模式", "把性能面板上的 Pro Gamer 改名为 ACE 模式"),
+        FeatureMeta("ace_engine", "解锁 Ace Engine 三芯片功能", "开放增强网络、疾速触控与新版性能面板门槛"),
+        FeatureMeta("ace_skin", "ACE 皮肤（伪装 realme 机型）", "放出 realme 专属 ACE 主题与 ACE ENGINE 标识，可能影响其它 realme 专属逻辑"),
+        FeatureMeta("geek_panel", "极客性能面板", "均衡/节能模式下也能调 CPU/GPU 频率"),
+        FeatureMeta("auto_hfr", "自动高刷模式", "解除机型门槛，任何机型都能开启"),
+        FeatureMeta("eye_protect", "游戏护眼 / AI 护眼", "解除设备与云控门槛，护眼可在所有游戏使用"),
+        FeatureMeta("no_bi", "屏蔽埋点上报", "拦截游戏助手的 BI 事件上报"),
+        FeatureMeta("super_frame_all", "全应用超级帧率", "解除超帧的包名白名单与云控/设备门槛"),
+        FeatureMeta("panel_blur_custom", "自定义模糊效果", "自定义悬浮面板背景模糊强度"),
+        FeatureMeta("panel_edge_gradient", "自定义侧边渐变", "自定义悬浮面板侧边渐变透明度"),
+        FeatureMeta("panel_mask_alpha_custom", "自定义遮罩透明度", "自定义悬浮面板遮罩透明度"),
+        FeatureMeta("panel_corner_custom", "自定义圆角", "自定义悬浮面板圆角大小"),
+)
+
+/** 搜索功能弹窗：按标题/说明/key 过滤所有可开关功能，直接切换。 */
+@Composable
+private fun FeatureSearchDialog(
+    extra: Map<String, Boolean>,
+    onExtra: (String, Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val q = query.trim().lowercase()
+    val results = remember(q, extra) {
+        if (q.isEmpty()) featureMetas
+        else featureMetas.filter {
+            it.title.lowercase().contains(q) || it.summary.lowercase().contains(q) ||
+                it.key.contains(q)
+        }
+    }
+    OverlayDialog(
+        show = true,
+        title = "搜索功能",
+        summary = if (q.isEmpty()) "共 ${featureMetas.size} 项功能，输入关键词筛选"
+        else "找到 ${results.size} 项匹配功能",
+        onDismissRequest = onDismiss,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            TextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = "功能名称 / 说明 / key",
+                useLabelAsPlaceholder = true,
+                singleLine = true,
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (results.isEmpty()) {
+                    Text(
+                        "没有匹配的功能",
+                        fontSize = 13.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+                results.forEach { meta ->
+                    EnhanceSwitchRow(
+                        title = meta.title,
+                        summary = meta.summary,
+                        checked = extra[meta.key] ?: false,
+                        onCheckedChange = { onExtra(meta.key, it) },
+                    )
+                }
+            }
+            TextButton(text = "关闭", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
+        }
     }
 }

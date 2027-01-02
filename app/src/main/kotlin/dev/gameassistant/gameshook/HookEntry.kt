@@ -1028,7 +1028,7 @@ class HookEntry : IXposedHookLoadPackage {
                             XposedHelpers.setObjectField(pref, "h", "弹幕样式")
                             XposedHelpers.setObjectField(pref, "i", "透明度、条数、速度、背景（Games Hook）")
                             val intent = Intent()
-                                .setClassName("dev.gameassistant.gameshook",
+                                .setClassName("io.github.dayuan531.gameshook",
                                     "dev.gameassistant.gameshook.MainActivity")
                                 .putExtra("open", "barrage_style")
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1091,6 +1091,55 @@ class HookEntry : IXposedHookLoadPackage {
         return null
     }
 
+    /** 开发者选项的持久化覆盖：key=1/0 每行一条（环境开关 SP 会被别的模块/游戏重置，这里自己记住）。 */
+    private fun devOptFile(ctx: Context): File {
+        val dir = ctx.getExternalFilesDir(null) ?: File("/sdcard/Android/data/$TARGET/files")
+        return File(dir, "hook_devopts.txt")
+    }
+
+    private fun readDevOpts(ctx: Context): Map<String, Boolean> {
+        val out = LinkedHashMap<String, Boolean>()
+        try {
+            val f = devOptFile(ctx)
+            if (f.exists()) {
+                for (ln in f.readLines()) {
+                    val k = ln.substringBefore('=', "").trim()
+                    val v = ln.substringAfter('=', "").trim()
+                    if (k.isNotEmpty() && (v == "1" || v == "0")) out[k] = v == "1"
+                }
+            }
+        } catch (_: Throwable) {}
+        return out
+    }
+
+    private fun saveDevOpt(ctx: Context, key: String, value: Boolean) {
+        try {
+            val cur = readDevOpts(ctx).toMutableMap()
+            cur[key] = value
+            devOptFile(ctx).writeText(cur.entries.joinToString("\n") { (k, v) -> "$k=" + (if (v) "1" else "0") } + "\n")
+        } catch (_: Throwable) {}
+    }
+
+    private fun applyDevOpts(ctx: Context, cl: ClassLoader, opts: Map<String, Boolean>) {
+        if (opts.isEmpty()) return
+        try {
+            val cloud = rc(cl, "cloud")
+            XposedBridge.hookAllMethods(cloud, "c", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val key = param.args.getOrNull(0) as? String ?: return
+                    val sp = param.args.getOrNull(1) as? String ?: return
+                    if (sp == "com.oplus.games_environment_switch") {
+                        val v = opts[key] ?: return
+                        param.result = v
+                    }
+                }
+            })
+            log("applied dev option overrides: ${opts.size}")
+        } catch (t: Throwable) {
+            log("apply dev opts fail: $t")
+        }
+    }
+
     private fun devPrefs(ctx: Context, cl: ClassLoader): android.content.SharedPreferences {
         try {
             val cloud = rc(cl, "cloud")
@@ -1150,7 +1199,8 @@ class HookEntry : IXposedHookLoadPackage {
         android.app.AlertDialog.Builder(act)
             .setTitle(title)
             .setMultiChoiceItems(titles.toTypedArray(), checked) { _, which, isChecked ->
-                sp.edit().putBoolean(keys[which], isChecked).apply()
+                sp.edit().putBoolean(keys[which], isChecked).commit()
+                saveDevOpt(ctx, keys[which], isChecked)
                 log("dev option ${keys[which]} -> $isChecked")
                 try {
                     android.widget.Toast.makeText(
@@ -1641,6 +1691,38 @@ class HookEntry : IXposedHookLoadPackage {
                     log("hooked HeytapMemberInfo.isVipExpired -> false")
                 } catch (t: Throwable) {
                     log("skip HeytapMemberInfo.isVipExpired: $t")
+                }
+                // 滤镜可用性门控（滤镜2/滤镜3 + 云控游戏名单）：
+                // bridge.gamefilter.a 的 h(pkg)/j(pkg)/l(pkg) 决定这台机/这个游戏能不能用滤镜；
+                // 游戏名单查的是 COSA 云控列表，未列入就 false。全部放开。
+                try {
+                    val gf = XposedHelpers.findClass(
+                        "com.coloros.gamespaceui.bridge.gamefilter.a", cl)
+                    for (mn in listOf("h", "j", "l")) {
+                        try {
+                            XposedBridge.hookAllMethods(gf, mn, object : XC_MethodHook() {
+                                override fun beforeHookedMethod(param: MethodHookParam) {
+                                    val m = param.method as? Method ?: return
+                                    if (m.returnType == Boolean::class.javaPrimitiveType) param.result = true
+                                }
+                            })
+                            log("hooked filter gate ${gf.name}.$mn -> true")
+                        } catch (_: Throwable) {}
+                    }
+                    // 滤镜能力判定（机型/颜色空间）：gamefilter.GameFilterFeature.isSupportGameColorSpace
+                    try {
+                        val gff = XposedHelpers.findClass(
+                            "business.module.gamefilter.GameFilterFeature", cl)
+                        XposedBridge.hookAllMethods(gff, "isSupportGameColorSpace",
+                            object : XC_MethodHook() {
+                                override fun beforeHookedMethod(param: MethodHookParam) {
+                                    param.result = true
+                                }
+                            })
+                        log("hooked GameFilterFeature.isSupportGameColorSpace -> true")
+                    } catch (_: Throwable) {}
+                } catch (t: Throwable) {
+                    log("skip filter gates: $t")
                 }
             } catch (t: Throwable) {
                 log("skip filter_vip: $t")
@@ -2795,6 +2877,9 @@ class HookEntry : IXposedHookLoadPackage {
             }
         }
 
+        // 开发者选项记忆：别的模块/游戏会把 environment_switch 重置，启动时把用户上次的选择覆盖回去
+        applyDevOpts(ctx, cl, readDevOpts(ctx))
+
         // 游戏助手开发者模式：设置里连点版本号 5 次会调 SettingAssistantImpl.jumpDeveloperMode()
         // （11.4/11.3.3/11.3.1 原本是空实现），这里改成弹出开发者选项分类页（读游戏自带 preference XML）。
         if (readFlag(ctx, "dev_options_entry")) {
@@ -2873,15 +2958,19 @@ class HookEntry : IXposedHookLoadPackage {
             // 2) 风驰内核能力判断
             try {
                 val ab = rc(cl, "ability")
-                XposedBridge.hookAllMethods(ab, "g", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val m = param.method as? Method ?: return
-                        if (m.returnType == Boolean::class.javaPrimitiveType && m.parameterCount == 0) {
-                            param.result = true
-                        }
-                    }
-                })
-                log("hooked ${ab.name}.g() -> true (isHummingBirdCore)")
+                for (mn in listOf("g", "M")) {
+                    try {
+                        XposedBridge.hookAllMethods(ab, mn, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                val m = param.method as? Method ?: return
+                                if (m.returnType == Boolean::class.javaPrimitiveType && m.parameterCount == 0) {
+                                    param.result = true
+                                }
+                            }
+                        })
+                        log("hooked ${ab.name}.$mn() -> true (isHummingBirdCore / HB animation)")
+                    } catch (_: Throwable) {}
+                }
             } catch (t: Throwable) {
                 log("skip hummingbird capability: $t")
             }
@@ -2905,8 +2994,83 @@ class HookEntry : IXposedHookLoadPackage {
                     } catch (_: Throwable) {}
                 }
                 log("hooked anime.a gates=$n -> true (start anime)")
+                // 启动动画选择/下载链日志：确认走到哪个分支、动画文件校验与下载是否发生
+                try {
+                    val animCls = XposedHelpers.findClass(
+                        "business.secondarypanel.start.anime.a", cl)
+                    XposedBridge.hookAllMethods(animCls, "b", object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            log("anime file check: ${param.args.getOrNull(0)} ${param.args.getOrNull(1)} -> ${param.result}")
+                        }
+                    })
+                    XposedBridge.hookAllMethods(animCls, "c", object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            log("anime download start: ${param.args.getOrNull(0)}")
+                        }
+                    })
+                    for (mn in listOf("d", "g")) {
+                        try {
+                            XposedBridge.hookAllMethods(animCls, mn, object : XC_MethodHook() {
+                                override fun afterHookedMethod(param: MethodHookParam) {
+                                    log("anime choice $mn -> ${param.result}")
+                                }
+                            })
+                        } catch (_: Throwable) {}
+                    }
+                    log("hooked anime selection logging")
+                    // 把选到的动画（single_display_chip / page_oneplus）换成设备上已有的风驰内核动画
+                    try {
+                        val md5Of = { f: java.io.File ->
+                            val md = java.security.MessageDigest.getInstance("MD5")
+                            md.update(f.readBytes())
+                            md.digest().joinToString("") { "%02x".format(it) }
+                        }
+                        XposedBridge.hookAllMethods(animCls, "l", object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                try {
+                                    val p0 = param.args.getOrNull(0) as? String ?: return
+                                    if (p0.contains("start_anime_single_display_chip") ||
+                                        p0.contains("start_anime_page_oneplus")) {
+                                        val nb = p0.substring(0, p0.lastIndexOf('/') + 1) +
+                                            "start_anime_humming_bird_event.webp"
+                                        val f = java.io.File(nb)
+                                        if (f.exists()) {
+                                            param.args[0] = nb
+                                            param.args[1] = md5Of(f)
+                                            log("anime force -> humming_bird_event")
+                                        }
+                                    }
+                                } catch (_: Throwable) {}
+                            }
+                        })
+                        log("hooked anime.l -> force humming_bird_event")
+                    } catch (t: Throwable) {
+                        log("skip anime force: $t")
+                    }
+                } catch (t: Throwable) {
+                    log("skip anime logging: $t")
+                }
             } catch (t: Throwable) {
                 log("skip hummingbird anim gates: $t")
+            }
+            // 4) 启动动画能力（StartupAnimationFeature）本身是否对该游戏启用（机型/云控/能力判定）
+            //    能力框架要 isSupported 为真才会去 initialize 播动画，这里直接放行。
+            try {
+                val sf = XposedHelpers.findClass(
+                    "com.oplus.games.arch.newarch.capabilities.d", cl)
+                var hit = false
+                XposedBridge.hookAllMethods(sf, "isSupported", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        param.result = java.lang.Boolean.TRUE
+                        if (!hit) {
+                            hit = true
+                            log("startup animation isSupported -> true (pkg=" + param.args.getOrNull(0) + ")")
+                        }
+                    }
+                })
+                log("hooked StartupAnimationFeature.isSupported -> true")
+            } catch (t: Throwable) {
+                log("skip startup isSupported: $t")
             }
         }
 
